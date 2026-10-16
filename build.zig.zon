@@ -5,6 +5,10 @@
     .paths = .{""},
     .fingerprint = 0x5a44bdd1198a0f4b,
     .dependencies = .{
+        .emacs_util_mods = .{
+            .url = "https://github.com/kiennq/emacs-util-mods/archive/67e89d65b3ae434097698c5f91bcc66c0b1d767e.tar.gz",
+            .hash = "emacs_util_mods-0.1.0-kS9tSswsAwDHMtJSSbYxPz-HlGVbyOAcPZQFku1xWbL5",
+        },
         .ghostty = .{
             .url = "https://release.files.ghostty.org/libghostty-vt/1.0.2/libghostty-vt-1.0.2.tar.gz",
             .hash = "ghostty-1.4.1-dev-5UdBC6tzVAFCKYXjQM8Fnu5pDcW8PHI126veUy4iuVhQ",
