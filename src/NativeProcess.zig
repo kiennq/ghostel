@@ -5,11 +5,12 @@ const Allocator = std.mem.Allocator;
 const gt = @import("ghostty-vt");
 
 const backend_types = @import("backend_types.zig");
-const RefCount = @import("RefCount.zig").RefCount;
-const emacs = @import("emacs.zig");
+const emacs = @import("emacs");
+const loader = @import("dyn_loader_abi");
 const GhostelHandler = @import("handler.zig").GhostelHandler;
 const GhostelTerm = @import("GhostelTerm.zig");
-const FixedArrayList = @import("fixed_array_list.zig").FixedArrayList;
+const NativeHandoff = @import("NativeHandoff.zig");
+const RingQueue = @import("RingQueue.zig").RingQueue;
 
 const Backend = switch (builtin.os.tag) {
     .windows => @import("ConPtyProcess.zig"),
@@ -21,41 +22,227 @@ pub const ChildProcess = Backend.ChildProcess;
 const Self = @This();
 
 const log = std.log.scoped(.NativeProcessHandler);
-const cancellation_poll_interval: std.Io.Duration = .fromMilliseconds(20);
-var active_readers: std.atomic.Value(usize) = .init(0);
 
 pub const ChannelFd = EventWriter.Fd;
 pub const ProcessParams = backend_types.ProcessParams;
 
+const CommandQueueUsableCapacity = 16 * 1024;
+const CommandQueueReservedStopSlots = 1;
+const CommandQueueCapacity = CommandQueueUsableCapacity + CommandQueueReservedStopSlots + 1;
+
+const EventMutex = struct {
+    locked: std.atomic.Value(bool) = .init(false),
+
+    fn lock(self: *@This()) void {
+        while (self.locked.swap(true, .acquire)) std.atomic.spinLoopHint();
+    }
+
+    fn tryLock(self: *@This()) bool {
+        return !self.locked.swap(true, .acquire);
+    }
+
+    fn unlock(self: *@This()) void {
+        self.locked.store(false, .release);
+    }
+};
+
+const HandoffPhase = enum(u8) {
+    dormant,
+    prepared,
+    committed,
+    discarded,
+};
+
+const HandoffRestorePhase = enum(u8) {
+    dormant,
+    committed,
+};
+
+pub const HandoffCommitResult = enum {
+    committed,
+    retry,
+    unavailable,
+};
+
+const WritePolicy = enum {
+    wait,
+    drop_if_blocked,
+
+    fn cancellation(self: WritePolicy, context: *const anyopaque) ?backend_types.CancellationToken {
+        return switch (self) {
+            .wait => null,
+            .drop_if_blocked => .{
+                .context = context,
+                .check_fn = rejectTerminalReplyWait,
+                .poll_interval = .fromMilliseconds(0),
+            },
+        };
+    }
+};
+
+const QueuedWrite = struct {
+    data: []u8,
+    policy: WritePolicy,
+};
+
+const Command = union(enum) {
+    write: QueuedWrite,
+    resize: backend_types.WinSize,
+    stop,
+
+    fn deinit(self: Command, alloc: Allocator) void {
+        switch (self) {
+            .write => |write| alloc.free(write.data),
+            .resize, .stop => {},
+        }
+    }
+
+    fn isStop(self: Command) bool {
+        return switch (self) {
+            .write, .resize => false,
+            .stop => true,
+        };
+    }
+};
+
 alloc: Allocator,
 io: std.Io,
-// The terminal owns the initial reference; the reader retains its own at spawn.
-refcount: RefCount(Self) = .init(1),
-
-backend_handoff_mutex: std.Io.Mutex = .init,
-write_mutex: std.Io.Mutex = .init,
-backend: ?Backend,
+backend: Backend,
+/// Independent master descriptor for foreground queries; the backend remains reader-owned.
+foreground_handle: ?Backend.ForegroundHandle = null,
+/// Foreground queries try-lock so retirement never makes Emacs wait.
+foreground_mutex: std.Io.Mutex = .init,
+commands: RingQueue(Command, CommandQueueCapacity) = .{},
 event_writer: EventWriter,
 replica_name: [:0]u8,
+child_pid: i64,
 // Buffer event notifications so large terminal updates can be reported with
 // few writes to Emacs.
-event_buf: FixedArrayList(u8, 16 * 1024) = .{},
+event_buf: std.ArrayList(u8) = .empty,
+event_mutex: EventMutex = .{},
+event_flushing: bool = false,
 
 owner: *GhostelTerm,
 stream: gt.Stream(GhostelHandler(*Self)),
+attached: std.atomic.Value(bool) = .init(false),
+handoff_phase: std.atomic.Value(HandoffPhase) = .init(.dormant),
+handoff_inflight: std.atomic.Value(bool) = .init(false),
+handoff_restore_phase: std.atomic.Value(HandoffRestorePhase) = .init(.dormant),
+handoff_gate: NativeHandoff.Gate = .{},
+parser_target: ?loader.NativeTarget = null,
 
-quit: bool = false,
+quit: std.atomic.Value(bool) = .init(false),
+detached: std.atomic.Value(bool) = .init(false),
+refresh_enabled: std.atomic.Value(bool) = .init(true),
+finish_drain_on_exit: bool = true,
+thread: std.Thread,
 
 const LockedStream = struct {
     process: *Self,
+    drained: bool = false,
 
     pub fn nextSlice(self: *LockedStream, data: []const u8) !void {
-        try self.process.owner.lock();
-        defer self.process.owner.unlock();
-        self.process.stream.nextSlice(data);
-        self.process.stream.handler.flushControlMode();
+        if (!self.process.attached.load(.acquire)) return;
+
+        while (true) {
+            try self.process.owner.lock();
+            if (!self.process.attached.load(.acquire)) {
+                self.process.owner.unlock();
+                return;
+            }
+
+            const phase = self.process.handoff_phase.load(.acquire);
+            switch (phase) {
+                .committed => {
+                    const target = self.process.parser_target orelse {
+                        self.process.owner.unlock();
+                        return error.NativeHandoffTargetUnavailable;
+                    };
+
+                    self.process.handoff_inflight.store(true, .release);
+                    self.process.owner.unlock();
+                    defer self.process.handoff_inflight.store(false, .release);
+
+                    var sink = NativeHandoff.CallbackSink{
+                        .effect_context = @ptrCast(self.process),
+                        .effect = &nativeEffectCallback,
+                        .reply_context = @ptrCast(self.process),
+                        .reply = &nativeReplyCallback,
+                    };
+                    const payload = NativeHandoff.RawPayload{
+                        .data = @ptrCast(data.ptr),
+                        .len = data.len,
+                        .callbacks = &sink,
+                    };
+                    if (data.len > 0 and !NativeHandoff.invoke(&target, &payload))
+                        return error.NativeParserInvokeFailed;
+                    self.drained = true;
+                    return;
+                },
+                .dormant => {
+                    self.process.parseDirectLocked(data, &self.drained);
+                    self.process.owner.unlock();
+                    return;
+                },
+                .prepared => {
+                    self.process.owner.unlock();
+                    self.process.handoff_gate.waitUncancelable(self.process.io);
+                    continue;
+                },
+                .discarded => {
+                    self.process.owner.unlock();
+                    return;
+                },
+            }
+        }
     }
 };
+
+fn nativeEffectCallback(
+    context: *anyopaque,
+    data: *const u8,
+    len: usize,
+) callconv(.c) bool {
+    const process: *Self = @ptrCast(@alignCast(context));
+    if (len == 0) return true;
+
+    process.event_mutex.lock();
+    defer process.event_mutex.unlock();
+
+    const bytes = @as([*]const u8, @ptrCast(data))[0..len];
+    const start = process.event_buf.items.len;
+    process.event_buf.appendSlice(process.alloc, bytes) catch |err| {
+        process.event_buf.shrinkRetainingCapacity(start);
+        log.err("ghostel: failed to queue native terminal effect: {s}", .{@errorName(err)});
+        return false;
+    };
+    return true;
+}
+
+fn nativeReplyCallback(
+    context: *anyopaque,
+    data: *const u8,
+    len: usize,
+) callconv(.c) bool {
+    const process: *Self = @ptrCast(@alignCast(context));
+    if (len == 0) return true;
+
+    const owned = process.alloc.dupe(
+        u8,
+        @as([*]const u8, @ptrCast(data))[0..len],
+    ) catch |err| {
+        log.err("ghostel: failed to allocate native terminal reply: {s}", .{@errorName(err)});
+        return false;
+    };
+    process.enqueue(.{ .write = .{ .data = owned, .policy = .drop_if_blocked } }) catch |err| {
+        process.alloc.free(owned);
+        if (err != error.ProcessExited) {
+            log.err("ghostel: failed to queue native terminal reply: {s}", .{@errorName(err)});
+        }
+        return false;
+    };
+    return true;
+}
 
 /// Return the child with a reference owned by the caller.
 pub fn init(
@@ -67,7 +254,6 @@ pub fn init(
     owner: *GhostelTerm,
     event_fd: ChannelFd,
 ) !*ChildProcess {
-    // Register channel cleanup first so backend initialization cannot leak the fd.
     var event_writer = try EventWriter.init(event_fd);
     errdefer event_writer.close();
 
@@ -81,133 +267,222 @@ pub fn init(
     child.refcount.retain();
     errdefer child.refcount.release();
 
+    const foreground_handle = backend.duplicateForegroundHandle();
+    errdefer Backend.closeForegroundHandle(foreground_handle);
+
     var stream: @TypeOf(self.stream) = .init(.{ .allocator = alloc, .handler = .init(alloc, owner, self) });
     errdefer stream.deinit();
 
     const replica_name = try alloc.dupeSentinel(u8, backend.replicaName(), 0);
     errdefer alloc.free(replica_name);
+    const child_pid = child.pidValue();
 
     self.* = .{
         .alloc = alloc,
         .io = io,
         .backend = backend,
+        .foreground_handle = foreground_handle,
         .event_writer = event_writer,
         .replica_name = replica_name,
+        .child_pid = child_pid,
         .owner = owner,
         .stream = stream,
+        .attached = .init(true),
+        .refresh_enabled = .init(owner.refresh_enabled),
+        .thread = undefined,
     };
     owner.refcount.retain();
     errdefer owner.refcount.release();
-    if (builtin.mode == .debug) _ = active_readers.fetchAdd(1, .monotonic);
-    errdefer if (builtin.mode == .debug) {
-        _ = active_readers.fetchSub(1, .release);
-    };
-    self.refcount.retain();
-    errdefer self.refcount.release();
-    const thread = try std.Thread.spawn(.{}, Self.run, .{self});
-    thread.detach();
+    if (builtin.mode == .debug) emacs.nativeReaderStarted();
+    errdefer if (builtin.mode == .debug) emacs.nativeReaderStopped();
+    self.thread = try std.Thread.spawn(.{}, Self.run, .{self});
     return child;
 }
 
-pub fn ptyWrite(self: *Self, env: emacs.Env, data: []const u8) !void {
-    while (!self.write_mutex.tryLock()) {
-        try env.checkQuit();
-        try std.Io.sleep(self.io, cancellation_poll_interval, std.Io.Clock.awake);
-    }
-    defer self.write_mutex.unlock(self.io);
+pub fn ptyWrite(self: *Self, _: emacs.Env, data: []const u8) !void {
+    if (data.len == 0) return;
 
-    var cancellation_env = env;
-    const cancellation = backend_types.CancellationToken{
-        .context = &cancellation_env,
-        .check_fn = checkEmacsQuit,
-        .poll_interval = cancellation_poll_interval,
+    const owned = try self.alloc.dupe(u8, data);
+    errdefer self.alloc.free(owned);
+    self.enqueue(.{ .write = .{ .data = owned, .policy = .wait } }) catch |err| switch (err) {
+        error.ProcessExited => {
+            self.alloc.free(owned);
+            return;
+        },
+        else => return err,
     };
-
-    var offset: usize = 0;
-    while (offset < data.len) {
-        switch (try self.ptyWriteBackend(data[offset..], cancellation)) {
-            .written => |n| {
-                offset += n;
-                try env.checkQuit();
-            },
-            .interrupted => return,
-        }
-    }
 }
 
 pub fn ptyWriteFromTerminal(self: *Self, data: []const u8) void {
-    // This callback runs with the terminal locked. Serialize it behind
-    // cancellable Emacs input, but never wait for space in the PTY input queue.
-    const backend = if (self.backend) |*backend| backend else return;
+    if (data.len == 0) return;
 
-    self.write_mutex.lock(self.io) catch return;
-    defer self.write_mutex.unlock(self.io);
-
-    const cancellation = backend_types.CancellationToken{
-        .context = self,
-        .check_fn = rejectTerminalReplyWait,
-        .poll_interval = .fromMilliseconds(0),
+    const owned = self.alloc.dupe(u8, data) catch |err| {
+        log.err("ghostel: Failed to allocate terminal reply: {any}", .{err});
+        return;
     };
-
-    var offset: usize = 0;
-    while (offset < data.len) {
-        if (@atomicLoad(bool, &self.quit, .monotonic)) return;
-        const write_result = backend.write(data[offset..], cancellation) catch |err| switch (err) {
-            error.TerminalReplyWouldBlock => return,
-            else => {
-                log.err("ghostel: Failed to write to PTY from terminal: {any}", .{err});
-                return;
-            },
-        };
-        switch (write_result) {
-            .written => |n| offset += n,
-            .interrupted => return,
+    self.enqueue(.{ .write = .{ .data = owned, .policy = .drop_if_blocked } }) catch |err| {
+        self.alloc.free(owned);
+        if (err != error.ProcessExited) {
+            log.err("ghostel: Failed to queue terminal reply: {any}", .{err});
         }
-    }
+    };
 }
 
 fn rejectTerminalReplyWait(_: *const anyopaque) !void {
     return error.TerminalReplyWouldBlock;
 }
 
-fn ptyWriteBackend(
-    self: *Self,
-    data: []const u8,
-    cancellation: ?backend_types.CancellationToken,
-) !backend_types.WriteResult {
-    try self.backend_handoff_mutex.lock(self.io);
-    defer self.backend_handoff_mutex.unlock(self.io);
-
-    return if (self.backend) |*backend|
-        backend.write(data, cancellation)
-    else
-        .interrupted;
-}
-
-fn checkEmacsQuit(context: *const anyopaque) !void {
-    const env: *const emacs.Env = @ptrCast(@alignCast(context));
-    try env.checkQuit();
-}
-
 pub fn resizePty(self: *Self, size: backend_types.WinSize) !void {
-    try self.backend_handoff_mutex.lock(self.io);
-    defer self.backend_handoff_mutex.unlock(self.io);
+    self.enqueue(.{ .resize = size }) catch |err| switch (err) {
+        error.ProcessExited => return,
+        else => return err,
+    };
+}
 
-    if (self.backend) |*backend| try backend.resize(size);
+fn enqueue(self: *Self, command: Command) !void {
+    switch (command) {
+        .stop => {
+            if (self.quit.load(.acquire)) return error.ProcessExited;
+            if (!self.commands.push(command)) return error.CommandQueueFull;
+            self.backend.requestStop(self.thread);
+        },
+        else => {
+            if (self.detached.load(.acquire) or self.quit.load(.acquire)) {
+                return error.ProcessExited;
+            }
+            if (!self.commands.pushReserved(command, CommandQueueReservedStopSlots)) {
+                return error.CommandQueueFull;
+            }
+            self.backend.wakeCommands();
+        },
+    }
 }
 
 pub fn foregroundPgid(self: *Self) !?i32 {
-    try self.backend_handoff_mutex.lock(self.io);
-    defer self.backend_handoff_mutex.unlock(self.io);
+    if (!self.foreground_mutex.tryLock()) return null;
+    defer self.foreground_mutex.unlock(self.io);
 
-    if (self.backend) |*backend| return backend.foregroundPgid();
-    return null;
+    if (self.quit.load(.acquire) or self.detached.load(.acquire)) return null;
+    return Backend.foregroundPgidForHandle(self.foreground_handle);
 }
 
-// Overflow flushing may release the terminal lock. Arguments must remain
-// valid and unchanged while Emacs accesses the terminal.
+pub fn handoffPrepared(self: *Self) bool {
+    return self.handoff_phase.load(.acquire) == .prepared;
+}
+
+pub fn beginHandoff(self: *Self) !void {
+    if (!self.owner.mutex.tryLock()) return error.TerminalBusy;
+
+    if (!self.attached.load(.acquire) or !self.isRunning()) {
+        self.owner.unlock();
+        return error.ProcessExited;
+    }
+    switch (self.handoff_phase.load(.acquire)) {
+        .dormant => self.handoff_restore_phase.store(.dormant, .release),
+        .committed => {
+            if (self.parser_target == null) {
+                self.owner.unlock();
+                return error.NativeHandoffTargetUnavailable;
+            }
+            self.handoff_restore_phase.store(.committed, .release);
+        },
+        else => {
+            self.owner.unlock();
+            return error.HandoffUnavailable;
+        },
+    }
+    if (self.handoff_inflight.load(.acquire)) {
+        self.owner.unlock();
+        return error.HandoffInFlight;
+    }
+
+    self.handoff_phase.store(.prepared, .release);
+    self.handoff_gate.pause(self.io);
+    self.owner.unlock();
+    self.backend.wakeCommands();
+}
+
+pub fn commitHandoff(self: *Self, target: *const loader.NativeTarget) HandoffCommitResult {
+    if (!self.owner.mutex.tryLock()) return .retry;
+
+    if (!self.attached.load(.acquire) or !self.isRunning()) {
+        self.owner.unlock();
+        return .unavailable;
+    }
+    if (self.handoff_phase.load(.acquire) != .prepared) {
+        self.owner.unlock();
+        return .unavailable;
+    }
+    if (self.handoff_inflight.load(.acquire)) {
+        self.owner.unlock();
+        return .retry;
+    }
+
+    target.retain(target.context);
+    const previous = self.parser_target;
+    self.parser_target = target.*;
+    self.handoff_phase.store(.committed, .release);
+    self.handoff_restore_phase.store(.committed, .release);
+    self.owner.unlock();
+    self.handoff_gate.release(self.io);
+    if (previous) |old| old.release(old.context);
+    self.backend.wakeCommands();
+    return .committed;
+}
+
+pub fn cancelHandoff(self: *Self) bool {
+    const phase = self.handoff_phase.load(.acquire);
+    if (phase == .prepared) {
+        const restore = self.handoff_restore_phase.load(.acquire);
+        _ = self.handoff_phase.cmpxchgStrong(
+            phase,
+            switch (restore) {
+                .dormant => .dormant,
+                .committed => .committed,
+            },
+            .acq_rel,
+            .acquire,
+        );
+    }
+
+    self.handoff_gate.release(self.io);
+    self.backend.wakeCommands();
+    return true;
+}
+
+fn parseDirectLocked(self: *Self, data: []const u8, drained: *bool) void {
+    self.stream.nextSlice(data);
+    self.stream.handler.flushControlMode();
+    drained.* = true;
+}
+
+fn prepareHandoffForFinalDrain(self: *Self) bool {
+    self.owner.mutex.lockUncancelable(self.io);
+    switch (self.handoff_phase.load(.acquire)) {
+        .prepared => self.handoff_phase.store(
+            switch (self.handoff_restore_phase.load(.acquire)) {
+                .dormant => .dormant,
+                .committed => .committed,
+            },
+            .release,
+        ),
+        else => {},
+    }
+    self.handoff_gate.release(self.io);
+    const has_pending_events = self.hasPendingEventsLocked();
+    self.owner.unlock();
+    return has_pending_events;
+}
+
+// Buffer semantic callbacks until the PTY drain completes. If allocation
+// fails, `effect` rolls back only the incomplete callback.
 pub fn effect(self: *Self, comptime func: []const u8, args: anytype) void {
-    self.effectFallible(func, args) catch |err| {
+    self.event_mutex.lock();
+    defer self.event_mutex.unlock();
+
+    const event_len = self.event_buf.items.len;
+    self.effectFallibleLocked(func, args) catch |err| {
+        self.event_buf.shrinkRetainingCapacity(event_len);
         log.err("ghostel: Failed to write to event pipe: {s}", .{@errorName(err)});
     };
 }
@@ -216,44 +491,44 @@ pub fn replicaName(self: *Self) [*:0]const u8 {
     return self.replica_name.ptr;
 }
 
-fn effectFallible(self: *Self, comptime func: []const u8, args: anytype) !void {
-    try self.writeEvent("(");
-    try self.writeEvent(func);
+fn effectFallibleLocked(self: *Self, comptime func: []const u8, args: anytype) !void {
+    try self.writeEventLocked("(");
+    try self.writeEventLocked(func);
     inline for (@typeInfo(@TypeOf(args)).@"struct".field_names) |field_name| {
-        try self.writeEvent(" ");
-        try self.writeEventLispValue(@field(args, field_name));
+        try self.writeEventLocked(" ");
+        try self.writeEventLispValueLocked(@field(args, field_name));
     }
-    try self.writeEvent(")");
+    try self.writeEventLocked(")");
 }
 
-fn writeEventLispValue(self: *Self, val: anytype) !void {
+fn writeEventLispValueLocked(self: *Self, val: anytype) !void {
     const T = @TypeOf(val);
     const ty = @typeInfo(T);
     switch (ty) {
-        .pointer => try self.writeEventLispString(val),
-        .optional => if (val) |v| try self.writeEventLispValue(v) else try self.writeEvent("nil"),
-        .int => try self.writeEventLispNumber(val),
+        .pointer => try self.writeEventLispStringLocked(val),
+        .optional => if (val) |v| try self.writeEventLispValueLocked(v) else try self.writeEventLocked("nil"),
+        .int => try self.writeEventLispNumberLocked(val),
         else => @compileError(std.fmt.comptimePrint("Non-supported type: {}", .{T})),
     }
 }
 
-fn writeEventLispNumber(self: *Self, val: anytype) !void {
+fn writeEventLispNumberLocked(self: *Self, val: anytype) !void {
     var buf: [1024]u8 = undefined;
     const str = try std.mem.printSentinel(&buf, "{}", .{val}, 0);
-    try self.writeEvent(str);
+    try self.writeEventLocked(str);
 }
 
-fn writeEventLispString(self: *Self, str: []const u8) !void {
-    try self.writeEvent("\"");
+fn writeEventLispStringLocked(self: *Self, str: []const u8) !void {
+    try self.writeEventLocked("\"");
     for (str) |ch| {
         switch (ch) {
-            '\\' => try self.writeEvent("\\\\"),
-            '\n' => try self.writeEvent("\\n"),
-            '"' => try self.writeEvent("\\\""),
-            else => try self.writeEvent(&[_]u8{ch}),
+            '\\' => try self.writeEventLocked("\\\\"),
+            '\n' => try self.writeEventLocked("\\n"),
+            '"' => try self.writeEventLocked("\\\""),
+            else => try self.writeEventLocked(&[_]u8{ch}),
         }
     }
-    try self.writeEvent("\"");
+    try self.writeEventLocked("\"");
 }
 
 fn run(self: *Self) void {
@@ -263,29 +538,60 @@ fn run(self: *Self) void {
     self.loop() catch |err| {
         log.warn("ghostel: error in read loop: {any}", .{err});
     };
+    self.quit.store(true, .release);
+    self.discardCommands();
+    // Drop the duplicate before the reaper closes its master; otherwise it
+    // would suppress the PTY hangup that can let the child exit.
+    self.retireForegroundHandle();
 
-    var backend = self.retireBackend() orelse unreachable;
+    if (self.finish_drain_on_exit) {
+        const handoff_drained = if (self.attached.load(.acquire))
+            self.prepareHandoffForFinalDrain()
+        else
+            false;
+        var final_stream = LockedStream{ .process = self };
+        self.backend.finishDrain(&final_stream) catch |err| {
+            log.warn("ghostel: error finishing read loop: {any}", .{err});
+        };
+        if (self.attached.load(.acquire) and
+            (final_stream.drained or handoff_drained or self.hasPendingEvents()))
+        {
+            self.notifyVtUpdate() catch |err| {
+                log.warn("ghostel: error notifying final terminal update: {any}", .{err});
+            };
+        }
+    }
 
-    var final_stream = LockedStream{ .process = self };
-    backend.finishDrain(&final_stream) catch |err| {
-        log.warn("ghostel: error finishing read loop: {any}", .{err});
-    };
-    self.notifyVtUpdate() catch |err| {
-        log.warn("ghostel: error notifying final terminal update: {any}", .{err});
-    };
-
-    // No parser callback can use the terminal after stream destruction. Drop
-    // its reader reference before waiting for a potentially SIGHUP-ignoring
-    // child, so only the backend and event channel need to outlive the buffer.
+    // The parser stream is reader-owned. Destroy it only after the final
+    // callback, then release the terminal before child reaping can block.
     self.owner.mutex.lockUncancelable(self.io);
+    const old_target = self.parser_target;
+    self.parser_target = null;
+    self.handoff_phase.store(.discarded, .release);
+    self.handoff_gate.release(self.io);
     self.stream.deinit();
     self.owner.unlock();
+    if (old_target) |target| target.release(target.context);
     self.owner.refcount.release();
-    const event_writer = self.event_writer;
-    self.refcount.release();
-    if (builtin.mode == .debug) _ = active_readers.fetchSub(1, .release);
+    if (builtin.mode == .debug) emacs.nativeReaderStopped();
 
-    finishEventChannel(event_writer, backend.deinitAndWait());
+    const backend = self.backend.takeForReaper();
+
+    // Let detached cleanup join the reader without waiting for child exit;
+    // the detached reaper owns the child wait and final framed exit event.
+    const reaper_thread = std.Thread.spawn(
+        .{ .stack_size = 1024 * 1024 },
+        reapChild,
+        .{ backend, self.event_writer },
+    ) catch |err| {
+        log.err(
+            "ghostel: failed to spawn reaper thread; reaping inline: {any}",
+            .{err},
+        );
+        reapChild(backend, self.event_writer);
+        return;
+    };
+    reaper_thread.detach();
 }
 
 fn loop(self: *Self) !void {
@@ -293,88 +599,381 @@ fn loop(self: *Self) !void {
 }
 
 fn loopOnce(self: *Self) !bool {
-    if (@atomicLoad(bool, &self.quit, .monotonic)) return false;
-
-    // The reader thread exclusively owns backend retirement, so self.backend is
-    // stable here without the handoff mutex.
-    if (self.backend) |*backend| {
-        var stream = LockedStream{ .process = self };
-        const keep_going = try backend.drain(&stream);
-        try self.notifyVtUpdate();
-        return keep_going;
+    if (self.quit.load(.acquire)) {
+        self.discardCommands();
+        return false;
+    }
+    if (!try self.processCommands(&self.backend)) return false;
+    if (self.quit.load(.acquire)) {
+        self.discardCommands();
+        return false;
     }
 
-    return false;
+    var stream = LockedStream{ .process = self };
+    const result = try self.backend.drain(&stream);
+    if (stream.drained or self.hasPendingEvents()) try self.notifyVtUpdate();
+
+    return switch (result) {
+        .output, .command => true,
+        .finished => blk: {
+            self.quit.store(true, .release);
+            self.discardCommands();
+            break :blk false;
+        },
+        .stopped => blk: {
+            self.finish_drain_on_exit = false;
+            self.quit.store(true, .release);
+            self.discardCommands();
+            break :blk false;
+        },
+    };
 }
 
-fn retireBackend(self: *Self) ?Backend {
-    self.backend_handoff_mutex.lockUncancelable(self.io);
-    defer self.backend_handoff_mutex.unlock(self.io);
+fn processCommands(self: *Self, backend: *Backend) !bool {
+    while (self.commands.pop()) |command| {
+        switch (command) {
+            .write => |write| {
+                defer self.alloc.free(write.data);
 
-    const backend = self.backend orelse return null;
-    self.backend = null;
-    return backend;
+                var offset: usize = 0;
+                while (offset < write.data.len) {
+                    const write_result = backend.write(
+                        write.data[offset..],
+                        write.policy.cancellation(self),
+                    ) catch |err| {
+                        if (err == error.TerminalReplyWouldBlock) break;
+                        if (err == error.ProcessExited) {
+                            self.quit.store(true, .release);
+                            self.discardCommands();
+                            return false;
+                        }
+                        log.warn("ghostel: dropping queued native input after write failed: {any}", .{err});
+                        break;
+                    };
+                    switch (write_result) {
+                        .written => |n| offset += n,
+                        .interrupted => {
+                            if (!self.processPendingStop()) return false;
+                        },
+                    }
+                }
+            },
+            .resize => |size| {
+                backend.resize(size) catch |err| {
+                    log.warn("ghostel: dropping queued resize after resize failed: {any}", .{err});
+                };
+            },
+            .stop => {
+                self.finish_drain_on_exit = false;
+                self.quit.store(true, .release);
+                self.discardCommands();
+                return false;
+            },
+        }
+    }
+
+    return true;
+}
+
+fn processPendingStop(self: *Self) bool {
+    while (self.commands.pop()) |command| {
+        if (command.isStop()) {
+            self.finish_drain_on_exit = false;
+            self.quit.store(true, .release);
+            self.discardCommands();
+            return false;
+        }
+        command.deinit(self.alloc);
+    }
+    return true;
+}
+
+fn discardCommands(self: *Self) void {
+    while (self.commands.pop()) |command| command.deinit(self.alloc);
 }
 
 fn notifyVtUpdate(self: *Self) !void {
-    if (self.event_buf.len == 0) try self.writeEvent("()");
-    try self.flushEvents();
+    try self.notifyVtUpdateWithWriter(&self.event_writer);
+}
+
+fn notifyVtUpdateWithWriter(self: *Self, writer: anytype) !void {
+    self.event_mutex.lock();
+    if (self.event_buf.items.len == 0) {
+        if (!self.refresh_enabled.load(.acquire) or self.handoff_gate.isPaused(self.io)) {
+            self.event_mutex.unlock();
+            return;
+        }
+        self.event_buf.appendSlice(self.alloc, "()") catch |err| {
+            self.event_mutex.unlock();
+            return err;
+        };
+    }
+    self.event_mutex.unlock();
+    try self.flushEventsWithWriter(writer);
 }
 
 fn writeEvent(self: *Self, data: []const u8) !void {
-    var written: usize = 0;
-    while (written < data.len) {
-        const space = self.event_buf.unusedCapacity();
-        if (space == 0) {
-            // Only effects can overflow this buffer, under LockedStream's
-            // single terminal lock. notifyVtUpdate writes "()" into an empty
-            // buffer. Emacs may need the terminal lock to drain the pipe.
-            std.debug.assert(self.owner.mutex.lock_count == 1);
-            self.owner.unlock();
-            defer self.owner.mutex.lockUncancelable(self.io);
-            try self.flushEvents();
-            continue;
-        }
+    self.event_mutex.lock();
+    defer self.event_mutex.unlock();
+    try self.writeEventLocked(data);
+}
 
-        const n = @min(data.len - written, space);
-        try self.event_buf.appendSlice(data[written..(written + n)]);
-        written += n;
-    }
+fn writeEventLocked(self: *Self, data: []const u8) !void {
+    try self.event_buf.appendSlice(self.alloc, data);
 }
 
 fn flushEvents(self: *Self) !void {
-    try self.event_writer.write(self.event_buf.items());
-    self.event_buf.resize(0);
+    try self.flushEventsWithWriter(&self.event_writer);
 }
 
-fn finishEventChannel(event_writer: EventWriter, exit_code: u32) void {
-    var writer = event_writer;
+fn flushEventsWithWriter(self: *Self, writer: anytype) !void {
+    self.event_mutex.lock();
+    const len = self.event_buf.items.len;
+    if (len == 0) {
+        self.event_mutex.unlock();
+        return;
+    }
+    self.event_flushing = true;
+    const batch = self.event_buf.items;
+    self.event_mutex.unlock();
 
-    // A bare number is not a terminal callback; the Elisp event filter treats
-    // it as the child's exit status and deletes the pipe process to run its
-    // sentinel. Closing the fd after the write releases Emacs' pipe.
-    var exit_code_buf: [11]u8 = undefined;
-    const str = std.fmt.bufPrint(&exit_code_buf, "{}\n", .{exit_code}) catch unreachable;
-    writer.write(str) catch |err| {
-        log.warn("ghostel: Failed to write native child exit event: {any}", .{err});
-    };
+    const write_result = writer.write(batch);
+
+    self.event_mutex.lock();
+    self.event_flushing = false;
+    if (write_result) |_| {
+        if (self.event_buf.items.len < len) {
+            self.event_mutex.unlock();
+            return error.EventBufferChanged;
+        }
+
+        const remaining = self.event_buf.items.len - len;
+        std.mem.copyForwards(
+            u8,
+            self.event_buf.items[0..remaining],
+            self.event_buf.items[len..],
+        );
+        self.event_buf.shrinkRetainingCapacity(remaining);
+        self.event_mutex.unlock();
+    } else |err| {
+        self.event_mutex.unlock();
+        return err;
+    }
+}
+
+fn hasPendingEventsLocked(self: *Self) bool {
+    self.event_mutex.lock();
+    defer self.event_mutex.unlock();
+    return self.event_buf.items.len > 0;
+}
+
+fn hasPendingEvents(self: *Self) bool {
+    return self.hasPendingEventsLocked();
+}
+
+fn reapChild(backend: Backend.Reaper, event_writer: EventWriter) void {
+    var be = backend;
+    const pid = be.pid;
+    const exit_code = be.deinitAndWait();
+
+    var writer = event_writer;
+    var buf: [64]u8 = undefined;
+    const marker = std.fmt.bufPrint(&buf, "\x1e{} {}\n", .{ pid, exit_code }) catch unreachable;
+    writer.write(marker) catch |err| log.warn("ghostel: failed to write native exit event: {any}", .{err});
     writer.close();
 }
 
-pub fn requestStop(self: *Self) void {
-    @atomicStore(bool, &self.quit, true, .monotonic);
+pub fn deinit(self: *Self) void {
+    if (self.detached.swap(true, .acq_rel)) return;
 
-    self.backend_handoff_mutex.lockUncancelable(self.io);
-    defer self.backend_handoff_mutex.unlock(self.io);
-    if (self.backend) |*backend| backend.requestStop();
+    self.detachOutput();
+    self.enqueue(.stop) catch |err| switch (err) {
+        error.ProcessExited => {},
+        else => log.warn("ghostel: failed to queue native stop command: {any}", .{err}),
+    };
+
+    const cleanup_thread = std.Thread.spawn(
+        .{ .stack_size = 1024 * 1024 },
+        cleanupDetached,
+        .{self},
+    ) catch |err| {
+        // The reader still retires this descriptor before backend reaping.
+        log.err("ghostel: failed to spawn native cleanup thread: {any}", .{err});
+        return;
+    };
+    cleanup_thread.detach();
 }
 
-/// For debug builds: Waits until all readers have been shut down.
-pub fn waitForReaders() void {
-    while (active_readers.load(.acquire) != 0) std.Thread.yield() catch {};
+fn retireForegroundHandle(self: *Self) void {
+    self.foreground_mutex.lockUncancelable(self.io);
+    defer self.foreground_mutex.unlock(self.io);
+
+    Backend.closeForegroundHandle(self.foreground_handle);
+    self.foreground_handle = null;
 }
 
-pub fn destroy(self: *Self) void {
+pub fn isRunning(self: *Self) bool {
+    return !self.quit.load(.acquire) and !self.detached.load(.acquire);
+}
+
+pub fn setRefreshEnabled(self: *Self, enabled: bool) void {
+    self.refresh_enabled.store(enabled, .release);
+}
+
+fn detachOutput(self: *Self) void {
+    self.attached.store(false, .release);
+    self.handoff_phase.store(.discarded, .release);
+    self.handoff_gate.release(self.io);
+}
+
+fn cleanupDetached(self: *Self) void {
+    // Retire before join so a copied PTY descriptor cannot suppress hangup.
+    self.retireForegroundHandle();
+    self.thread.join();
+    self.backend.closeWakeEndpoints();
+    self.discardCommands();
+    self.event_buf.deinit(self.alloc);
     self.alloc.free(self.replica_name);
     self.alloc.destroy(self);
+}
+
+const RecordingEventWriter = struct {
+    alloc: Allocator,
+    bytes: std.ArrayList(u8) = .empty,
+
+    fn write(self: *@This(), data: []const u8) !void {
+        try self.bytes.appendSlice(self.alloc, data);
+    }
+
+    fn deinit(self: *@This()) void {
+        self.bytes.deinit(self.alloc);
+    }
+};
+
+fn makeTestProcess(io: std.Io) Self {
+    return .{
+        .alloc = std.testing.allocator,
+        .io = io,
+        .backend = undefined,
+        .event_writer = .{ .fd = -1 },
+        .replica_name = undefined,
+        .child_pid = 4242,
+        .owner = undefined,
+        .stream = undefined,
+        .thread = undefined,
+    };
+}
+
+test "event serialization does not write while buffering" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    var process: Self = undefined;
+    process.alloc = std.testing.allocator;
+    process.io = threaded.io();
+    process.event_buf = .empty;
+    process.event_mutex = .{};
+    defer process.event_buf.deinit(process.alloc);
+    process.event_writer = .{ .fd = -1 };
+
+    const payload = try std.testing.allocator.alloc(u8, 20 * 1024);
+    defer std.testing.allocator.free(payload);
+    @memset(payload, 'x');
+
+    try process.writeEvent(payload);
+    try std.testing.expectEqualSlices(u8, payload, process.event_buf.items);
+}
+
+test "paused empty VT update does not write a refresh" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    var process = makeTestProcess(threaded.io());
+    defer process.event_buf.deinit(process.alloc);
+    process.setRefreshEnabled(false);
+
+    var writer = RecordingEventWriter{ .alloc = std.testing.allocator };
+    defer writer.deinit();
+
+    try process.notifyVtUpdateWithWriter(&writer);
+    try std.testing.expectEqualSlices(u8, "", writer.bytes.items);
+    try std.testing.expectEqual(@as(usize, 0), process.event_buf.items.len);
+}
+
+test "semantic callbacks flush while refresh notifications are paused" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    var process = makeTestProcess(threaded.io());
+    defer process.event_buf.deinit(process.alloc);
+    process.setRefreshEnabled(false);
+
+    var writer = RecordingEventWriter{ .alloc = std.testing.allocator };
+    defer writer.deinit();
+
+    process.effect("ghostel--bell", .{});
+    try process.notifyVtUpdateWithWriter(&writer);
+
+    try std.testing.expectEqualSlices(u8, "(ghostel--bell)", writer.bytes.items);
+    try std.testing.expectEqual(@as(usize, 0), process.event_buf.items.len);
+}
+
+test "refresh notifications are active by default and resume when enabled" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    var process = makeTestProcess(threaded.io());
+    defer process.event_buf.deinit(process.alloc);
+
+    var writer = RecordingEventWriter{ .alloc = std.testing.allocator };
+    defer writer.deinit();
+
+    try process.notifyVtUpdateWithWriter(&writer);
+    try std.testing.expectEqualSlices(u8, "()", writer.bytes.items);
+
+    process.setRefreshEnabled(false);
+    try process.notifyVtUpdateWithWriter(&writer);
+    try std.testing.expectEqualSlices(u8, "()", writer.bytes.items);
+
+    process.setRefreshEnabled(true);
+    try process.notifyVtUpdateWithWriter(&writer);
+    try std.testing.expectEqualSlices(u8, "()()", writer.bytes.items);
+}
+
+test "detached output does not touch owner" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    var process: Self = undefined;
+    process.io = threaded.io();
+    process.owner = @ptrFromInt(0x1000);
+    process.attached = .init(false);
+
+    var stream = LockedStream{ .process = &process };
+    try stream.nextSlice("detached");
+}
+
+test "terminal replies reject PTY capacity waits" {
+    const context: u8 = 0;
+    const cancellation = WritePolicy.drop_if_blocked.cancellation(&context).?;
+
+    try std.testing.expectEqual(@as(i64, 0), cancellation.poll_interval.toMilliseconds());
+    try std.testing.expectError(error.TerminalReplyWouldBlock, cancellation.check());
+}
+
+test "handoff sticky event gate suppresses refreshes" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    var process = makeTestProcess(threaded.io());
+    defer process.event_buf.deinit(process.alloc);
+    process.handoff_gate.pause(process.io);
+
+    var writer = RecordingEventWriter{ .alloc = std.testing.allocator };
+    defer writer.deinit();
+
+    try process.notifyVtUpdateWithWriter(&writer);
+    try std.testing.expectEqualSlices(u8, "", writer.bytes.items);
+}
+
+test "native effect callback queues one complete Lisp form" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    var process = makeTestProcess(threaded.io());
+    defer process.event_buf.deinit(process.alloc);
+
+    const form = "(ghostel--bell)";
+    try std.testing.expect(nativeEffectCallback(
+        @ptrCast(&process),
+        &form[0],
+        form.len,
+    ));
+    try std.testing.expectEqualSlices(u8, form, process.event_buf.items);
 }
