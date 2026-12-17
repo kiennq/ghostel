@@ -58,7 +58,6 @@ def main():
             send_frame(peer, b"strap" + FIRST + MARKER[:4], opcode=0)
             assert receive_client_frame(stream) == (0x8A, b"probe")
             if reload_requested:
-                print("GATED", flush=True)
                 assert sys.stdin.readline().strip() == "go"
             send_frame(peer, MARKER[4:] + CONTROL + b"\x1b")
             send_frame(peer, b"\\" + LAST + MARKER[:5])

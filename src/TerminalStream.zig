@@ -379,6 +379,7 @@ fn receiveFrom(self: *Self, source: anytype) !void {
 fn welcome(self: *Self, input: *DelimitedInput, bytes: []const u8) !void {
     try self.barrier('M', bytes, null);
     input.marker = self.marker[0..self.marker_len];
+    self.welcome_ready.store(true, .release);
     if (self.tail.items.len != 0) {
         defer self.tail.clearRetainingCapacity();
         try input.feed(self.tail.items, self);
@@ -386,9 +387,6 @@ fn welcome(self: *Self, input: *DelimitedInput, bytes: []const u8) !void {
         if (!self.refresh_pending.swap(true, .acq_rel))
             try self.events.publish(&self.writer, "(:redraw)\n");
     }
-    try self.owner.lock();
-    self.welcome_ready.store(true, .release);
-    self.owner.unlock();
 }
 
 fn receiveFed(self: *Self) !void {

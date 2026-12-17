@@ -83,12 +83,6 @@ With RELOAD, swap the renderer before processing the resize."
                     original-send-files ghostel--send-files-function)))
           (if reload
               (progn
-                (ghostel-test--wait-until
-                 (lambda ()
-                   (with-current-buffer server-buffer
-                     (goto-char (point-min))
-                     (search-forward "GATED" nil t)))
-                 server 5)
                 (with-current-buffer terminal
                   (setq original-term ghostel--term
                         stream-source (process-get stream-pipe
@@ -96,10 +90,13 @@ With RELOAD, swap the renderer before processing the resize."
                         original-size (ghostel-terminal-size))
                   (ghostel-test--wait-until
                    (lambda ()
+                     (unless (process-live-p server)
+                       (ert-fail (with-current-buffer server-buffer
+                                   (buffer-string))))
                      (string-match-p
                       "before"
                       (ghostel-test--terminal-text)))
-                   stream-pipe 5)
+                   nil 5)
                   (ghostel-test--wait-until
                    (lambda () (ghostel-test--redraw original-term t))
                    stream-pipe 5)
