@@ -28,18 +28,6 @@ COUNT is the minimum number of occurrences, defaulting to one."
          (or count 1)))
    5))
 
-(defun ghostel-test-reload--cleanup (buffer process)
-  "Stop BUFFER's native reader and PROCESS without changing test assertions."
-  (when (buffer-live-p buffer)
-    (with-current-buffer buffer
-      (let ((term (or (and (boundp 'ghostel--native-transport-term)
-                           ghostel--native-transport-term)
-                      ghostel--term)))
-        (when (and term (fboundp 'ghostel--kill-native-process))
-          (ignore-errors (ghostel--kill-native-process term))))))
-  (when (and process (process-live-p process))
-    (ignore-errors (delete-process process))))
-
 (ert-deftest ghostel-test-native-handoff-api-probes-v2-and-propagates-quit ()
   "A bound handoff function is insufficient without protocol version two."
   (let ((ghostel--native-handoff-functions '(ghostel--handoff-version))
@@ -759,7 +747,7 @@ COUNT is the minimum number of occurrences, defaulting to one."
                     'ghostel--native-transport-term buffer))
                   (should-not
                    (buffer-local-value 'ghostel--pty-out-function buffer))))))
-        (ghostel-test-reload--cleanup buffer process)))))
+        (ghostel-test--cleanup-exec-buffer buffer)))))
 
 (ert-deftest ghostel-test-reload-module-allows-saved-window-titles ()
   "Saved titles do not block reload or subsequent title updates."
@@ -797,7 +785,7 @@ COUNT is the minimum number of occurrences, defaulting to one."
             (ghostel--write-pty ghostel--term "\e]2;New shell title\a")
             (ghostel-test--wait-until
              (lambda () (equal ghostel-title "New shell title")) process 5))
-        (ghostel-test-reload--cleanup buffer process)))))
+        (ghostel-test--cleanup-exec-buffer buffer)))))
 
 (ert-deftest ghostel-test-reload-module-loader-failure-rolls-back ()
   "A loader failure cancels staging and resumes the same native process."
@@ -836,7 +824,7 @@ COUNT is the minimum number of occurrences, defaulting to one."
             (ghostel-test-reload--wait-for-text
              buffer process "GHOSTEL_RELOAD_ROLLBACK")
             (should (process-live-p process)))
-        (ghostel-test-reload--cleanup buffer process)))))
+        (ghostel-test--cleanup-exec-buffer buffer)))))
 
 (provide 'ghostel-reload-test)
 

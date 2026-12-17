@@ -274,10 +274,20 @@ BUFFER defaults to the current buffer."
   "Best-effort cleanup for a ghostel exec BUFFER."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
-      (when ghostel--term
-        (ignore-errors (ghostel--kill-native-process ghostel--term)))
-      (when (process-live-p ghostel--process)
-        (ignore-errors (delete-process ghostel--process)))
+      (let ((pipe ghostel--process)
+            (term (or ghostel--native-transport-term ghostel--term)))
+        (when term
+          (ignore-errors (ghostel--kill-native-process term)))
+        ;; Let the native reaper finish with its wake pipe before Emacs
+        ;; can reuse the pipe's descriptor for the next fixture.
+        (when (and (process-live-p pipe)
+                   (process-get pipe 'ghostel-native-pty)
+                   (process-get pipe 'ghostel--event-source))
+          (ignore-errors
+            (ghostel-test--wait-until (lambda () (not (process-live-p pipe)))
+                                      pipe 5)))
+        (when (process-live-p pipe)
+          (ignore-errors (delete-process pipe))))
       (when ghostel--redraw-timer
         (cancel-timer ghostel--redraw-timer)
         (setq ghostel--redraw-timer nil))
