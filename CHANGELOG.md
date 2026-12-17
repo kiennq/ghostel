@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.70.0] — 2026-12-17
+
+- Add native WebSocket framing and terminal streaming for Rexel.
+- Reload compatible native PTY and WebSocket renderers without moving VT parsing off the reader thread.
+
 ## [0.69.0] — 2026-12-16
 
 ### Added

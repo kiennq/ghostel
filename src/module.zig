@@ -9,6 +9,7 @@ const emacs = @import("emacs");
 const ComintFilter = @import("comint_filter.zig");
 const GhostelTerm = @import("GhostelTerm.zig");
 const NativeHandoff = @import("NativeHandoff.zig");
+const WebSocketModule = @import("WebSocketModule.zig");
 const png = @import("png.zig");
 const loader = @import("dyn_loader_abi");
 
@@ -39,6 +40,7 @@ export fn loader_module_init_generic(out: *loader.GenericManifest) callconv(.c) 
     // The dyn-loader path does not call `emacs_module_init`, so install
     // libghostty's process-global callbacks when the loader reads our manifest.
     GhostelTerm.setModuleRuntime(alloc, io.io());
+    WebSocketModule.setModuleRuntime(alloc, io.io());
     ComintFilter.setModuleAllocator(alloc);
     gt.sys.decode_png = &png.decode;
     out.* = .{
@@ -67,6 +69,7 @@ export fn emacs_module_init(runtime: *c.struct_emacs_runtime) callconv(.c) c_int
     const raw_env = runtime.get_environment.?(runtime);
     emacs.initModule(alloc, raw_env);
     GhostelTerm.setModuleRuntime(alloc, io.io());
+    WebSocketModule.setModuleRuntime(alloc, io.io());
     ComintFilter.setModuleAllocator(alloc);
     const env = emacs.Env.init(raw_env);
 
@@ -149,7 +152,8 @@ const module_functions = [_]emacs.FunctionEntry{
 // ---------------------------------------------------------------------------
 
 const exported_functions =
-    GhostelTerm.emacs_functions ++ module_functions ++ ComintFilter.emacs_functions;
+    GhostelTerm.emacs_functions ++ module_functions ++ ComintFilter.emacs_functions ++
+    WebSocketModule.emacs_functions;
 
 comptime {
     @setEvalBranchQuota(200_000);
@@ -309,6 +313,7 @@ fn logFn(
 
 test {
     _ = @import("handler.zig");
+    _ = @import("TerminalStream.zig");
 }
 
 test "loader module publishes generic export manifest" {

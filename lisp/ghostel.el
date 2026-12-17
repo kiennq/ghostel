@@ -4,7 +4,7 @@
 
 ;; Author: Daniel Kraus <daniel@kraus.my>
 ;; URL: https://github.com/dakra/ghostel
-;; Version: 0.69.0
+;; Version: 0.70.0
 ;; Keywords: terminals
 ;; Package-Requires: ((emacs "28.1") (compat "30.1.0.1"))
 ;; SPDX-License-Identifier: GPL-3.0-or-later
@@ -897,6 +897,15 @@ to nil to disable the regex fallback entirely (OSC 133 only)."
 (declare-function ghostel--pty-foreground-pgid "dyn-loader-module" (term))
 (declare-function ghostel--kill-native-process "dyn-loader-module" (term))
 (declare-function ghostel--spawn-native-process "dyn-loader-module" (term command pipe))
+(declare-function ghostel--terminal-stream-open "dyn-loader-module"
+                  (term pipe port host path protocol hello))
+(declare-function ghostel--native-event-source "dyn-loader-module" (term))
+(declare-function ghostel--drain-native-events "dyn-loader-module" (source callback pipe-ended))
+(declare-function ghostel--terminal-stream-feed "dyn-loader-module" (term bytes &optional reason))
+(declare-function ghostel--terminal-stream-close "dyn-loader-module" (term))
+(declare-function ghostel--terminal-stream-ack "dyn-loader-module" (term mode &optional tail))
+(declare-function ghostel--websocket-new "dyn-loader-module" (host path protocol))
+(declare-function ghostel--websocket-request "dyn-loader-module" (client))
 (declare-function ghostel--write-pty "dyn-loader-module" (term data))
 (declare-function ghostel--write-vt "dyn-loader-module" (term data))
 (declare-function ghostel--tty-password-input-p "dyn-loader-module" (path))
@@ -1717,6 +1726,19 @@ Replaces `ghostel--process' in terminals whose I/O is bridged elsewhere.")
 (defvar-local ghostel--send-files-function nil
   "The SEND-FILES function of `ghostel-make-terminal', nil without one.")
 
+(defvar-local ghostel--terminal-stream-process nil
+  "Event pipe for this bridged terminal's native receiver.")
+
+(defvar ghostel--terminal-stream-resize-buffer nil
+  "Buffer whose native stream is paused to apply a control message.")
+
+(defun ghostel-websocket-start (host path protocol)
+  "Create a native WebSocket client for HOST, PATH and PROTOCOL.
+Return (CLIENT . REQUEST).  Send REQUEST when the socket opens and
+pass received bytes to `ghostel-websocket-feed'."
+  (let ((client (ghostel--websocket-new host path protocol)))
+    (cons client (ghostel--websocket-request client))))
+
 (defconst ghostel--ended-reset
   "\e[?2026l\e[?1000l\e[?1002l\e[?1003l\e[?1004l"
   "Output for a terminal whose program or client is gone.
@@ -1762,6 +1784,7 @@ and nothing installed here, so a process filter can call this."
 Its client's functions are called no more and input typed in line mode
 is dropped.  The buffer stays as a read-only snapshot, with mouse and
 focus reports off, until `ghostel-make-terminal'."
+  (ghostel--close-current-terminal-stream)
   (when (eq ghostel--input-mode 'line)
     (ghostel--leave-input-mode t))
   (setq ghostel--pty-out-function nil
@@ -1770,6 +1793,196 @@ focus reports off, until `ghostel-make-terminal'."
   (ghostel-status--drop-running)
   (ghostel-write-output ghostel--ended-reset)
   (ghostel--sync-read-only))
+
+(defun ghostel-open-terminal-stream (port path protocol hello
+                                        on-message on-control on-close)
+  "Open native loopback WebSocket input for the current bridged terminal.
+Connect to PORT on 127.0.0.1 at PATH, negotiate PROTOCOL and send HELLO
+as binary data.  This does not change `ghostel-make-terminal' callbacks.
+
+Call ON-MESSAGE on Emacs's thread with each initial binary payload.
+It may return a marker string to turn on native VT parsing for later
+payloads, or (MARKER . TAIL) to include an unprocessed unibyte suffix
+of the same payload.  MARKER through ST delimits a control record:
+call ON-CONTROL with its body and pause until the callback returns.
+Both callbacks run with the terminal buffer current.  Terminal replies
+are suppressed because the remote side already answers the program.
+`ghostel-set-size' in ON-CONTROL commits the size before parsing resumes.
+
+Call ON-CLOSE with the additional native-mode bytes committed and a
+reason string or nil on EOF.  A nil byte count means the last position
+is unknown.  A held partial control record is not counted.  Return a
+handle for `ghostel-close-terminal-stream'."
+  (ghostel--start-terminal-stream
+   (lambda (term pipe)
+     (ghostel--terminal-stream-open term pipe port nil path protocol hello))
+   on-message on-control on-close))
+
+(defun ghostel-open-terminal-stream-over (socket host path protocol hello
+                                                on-message on-control on-close)
+  "Open native WebSocket terminal input on the network process SOCKET.
+Ghostel takes ownership of SOCKET, which may still be connecting.  HOST
+is the HTTP Host field.  PATH, PROTOCOL, HELLO, ON-MESSAGE, ON-CONTROL
+and ON-CLOSE are as in `ghostel-open-terminal-stream'.  The native
+receiver handles the upgrade and framing over SOCKET's byte stream."
+  (unless (and (processp socket) (process-live-p socket))
+    (error "Expected a live network process"))
+  (condition-case err
+      (ghostel--start-terminal-stream
+       (lambda (term pipe)
+         (ghostel--terminal-stream-open term pipe nil host path protocol hello))
+       on-message on-control on-close socket)
+    ((error quit)
+     (when (process-live-p socket)
+       (delete-process socket))
+     (signal (car err) (cdr err)))))
+
+(defun ghostel--start-terminal-stream (start on-message on-control on-close &optional socket)
+  "Call START with the terminal and event pipe, and install its callbacks.
+ON-MESSAGE, ON-CONTROL and ON-CLOSE are as in
+`ghostel-open-terminal-stream'.  SOCKET supplies wire bytes when non-nil."
+  (unless (and (derived-mode-p 'ghostel-mode)
+               ghostel--term (not ghostel--process)
+               (not ghostel--terminal-stream-process))
+    (error "Expected a bridged terminal without a native stream"))
+  (let ((pipe (make-pipe-process :name "ghostel-terminal-stream"
+                                 :buffer (current-buffer) :coding 'binary
+                                 :noquery t :filter #'ghostel--events-filter))
+        (opened nil))
+    (unwind-protect
+        (progn
+          (process-put pipe 'ghostel--event-term ghostel--term)
+          (process-put pipe 'ghostel--stream-renderer-term ghostel--term)
+          (process-put pipe 'ghostel-stream-message on-message)
+          (process-put pipe 'ghostel-stream-control on-control)
+          (process-put pipe 'ghostel-stream-close on-close)
+          (process-put pipe 'ghostel-stream-socket socket)
+          (setq ghostel--terminal-stream-process pipe)
+          (unless (eq t (funcall start ghostel--term pipe))
+            (error "This Ghostel module generation does not support native streams"))
+          (unless (ghostel--bind-native-event-source pipe ghostel--term)
+            (error "This Ghostel module generation does not support native events"))
+          (when socket
+            (set-process-coding-system socket 'binary 'binary)
+            (set-process-query-on-exit-flag socket nil)
+            (process-put socket 'ghostel-stream-pipe pipe)
+            (set-process-filter socket #'ghostel--terminal-stream-socket-filter)
+            (set-process-sentinel socket #'ghostel--terminal-stream-socket-sentinel)
+            (when (eq (process-status socket) 'open)
+              (ghostel--terminal-stream-feed ghostel--term t)))
+          (add-hook 'kill-buffer-hook #'ghostel--close-current-terminal-stream nil t)
+          (setq opened t)
+          pipe)
+      (unless opened (ghostel-close-terminal-stream pipe)))))
+
+(defun ghostel-close-terminal-stream (stream)
+  "Close STREAM without calling its close callback."
+  (when (and (processp stream) (process-get stream 'ghostel-stream-close))
+    (let ((term (process-get stream 'ghostel--event-term)))
+      (process-put stream 'ghostel--event-term nil)
+      (process-put stream 'ghostel--stream-renderer-term nil)
+      (process-put stream 'ghostel--event-source nil)
+      (set-process-sentinel stream #'ignore)
+      (when-let* ((socket (process-get stream 'ghostel-stream-socket)))
+        (process-put stream 'ghostel-stream-socket nil)
+        (when (eq stream (process-get socket 'ghostel-stream-pipe))
+          (process-put socket 'ghostel-stream-pipe nil)
+          (delete-process socket)))
+      (when-let* ((buffer (process-buffer stream))
+                  ((buffer-live-p buffer)))
+        (with-current-buffer buffer
+          (when (eq stream ghostel--terminal-stream-process)
+            (setq ghostel--terminal-stream-process nil)
+            (remove-hook 'kill-buffer-hook #'ghostel--close-current-terminal-stream t))))
+      (unwind-protect
+          (when (and term (fboundp 'ghostel--terminal-stream-close))
+            (ghostel--terminal-stream-close term))
+        (delete-process stream)))))
+
+(defun ghostel--terminal-stream-socket-filter (socket output)
+  "Feed raw network OUTPUT from SOCKET to its native worker."
+  (when-let* ((pipe (process-get socket 'ghostel-stream-pipe))
+              (term (process-get pipe 'ghostel--event-term)))
+    (condition-case err
+        (unless (ghostel--terminal-stream-feed term output)
+          (delete-process socket))
+      (error
+       (ghostel--terminal-stream-finish pipe nil (error-message-string err))))))
+
+(defun ghostel--terminal-stream-socket-sentinel (socket event)
+  "Handle SOCKET's status EVENT for the terminal worker."
+  (when-let* ((pipe (process-get socket 'ghostel-stream-pipe))
+              (term (process-get pipe 'ghostel--event-term)))
+    (cond
+     ((eq (process-status socket) 'open)
+      (ghostel--terminal-stream-feed term t))
+     ((not (process-live-p socket))
+      (ghostel--terminal-stream-feed
+       term nil (when (eq (process-status socket) 'failed) (string-trim event)))))))
+
+(defun ghostel--terminal-stream-socket-send (pipe bytes)
+  "Send native-generated wire BYTES to PIPE's underlying socket."
+  (when-let* ((socket (process-get pipe 'ghostel-stream-socket))
+              ((eq (process-status socket) 'open))
+              (term (process-get pipe 'ghostel--event-term)))
+    (condition-case err
+        (with-timeout (5 (error "WebSocket write timed out"))
+          (process-send-string socket bytes))
+      (error
+       (when (eq term (process-get pipe 'ghostel--event-term))
+         (ghostel--terminal-stream-feed term nil (error-message-string err))
+         (delete-process socket))))))
+
+(defun ghostel--close-current-terminal-stream ()
+  "Stop the native receiver before its terminal is replaced or killed."
+  (ghostel-close-terminal-stream ghostel--terminal-stream-process))
+
+(defconst ghostel--terminal-stream-effects
+  '(ghostel--bell ghostel--control-mode ghostel--set-title
+    ghostel--osc133-marker ghostel--osc-program-status
+    ghostel--program-status-reset ghostel--update-directory
+    ghostel--osc52-eval ghostel--osc52-handle
+    ghostel--handle-notification ghostel--osc-progress)
+  "Lisp callbacks the native receiver may send.")
+
+(defun ghostel--terminal-stream-event (pipe event)
+  "Handle one decoded terminal stream EVENT from PIPE."
+  (let ((term (process-get pipe 'ghostel--event-term)))
+    (pcase event
+      (`(,(and tag (or :message :control)) ,encoded)
+       (let* ((messagep (eq tag :message))
+              (callback (process-get pipe (if messagep 'ghostel-stream-message
+                                           'ghostel-stream-control)))
+              (ghostel--terminal-stream-resize-buffer (unless messagep (current-buffer)))
+              (result (save-current-buffer
+                        (funcall callback (base64-decode-string encoded)))))
+         (when (eq pipe ghostel--terminal-stream-process)
+           (if (and messagep (consp result))
+               (ghostel--terminal-stream-ack term (car result) (cdr result))
+             (ghostel--terminal-stream-ack term (and messagep (stringp result) result))))
+         nil))
+      (`(:effect ,function . ,args)
+       (when (memq function ghostel--terminal-stream-effects)
+         (with-demoted-errors "ghostel: native stream effect: %S"
+           (apply function args)))
+       nil)
+      (`(:redraw)
+       (ghostel--terminal-stream-ack term t)
+       t)
+      (`(:wire ,encoded)
+       (ghostel--terminal-stream-socket-send pipe (base64-decode-string encoded))
+       nil)
+      (_ (error "Unknown native terminal stream event")))))
+
+(defun ghostel--terminal-stream-finish (pipe offset reason)
+  "Release receiver PIPE and report its final OFFSET and REASON."
+  (when-let* ((buffer (process-buffer pipe))
+              ((buffer-live-p buffer)))
+    (with-current-buffer buffer
+      (when (eq pipe ghostel--terminal-stream-process)
+        (let ((close (process-get pipe 'ghostel-stream-close)))
+          (ghostel-close-terminal-stream pipe)
+          (funcall close offset reason))))))
 
 (defun ghostel-write-output (bytes &optional no-reply)
   "Write BYTES, output of this terminal's program, to the terminal.
@@ -1809,13 +2022,14 @@ window shows the buffer or its redraw is held back: a render then would
 lose the typed input, so the size takes effect with the next redraw and
 output until then is read at the old size."
   (when ghostel--term
-    (let ((buffer (current-buffer))
-          (same-size (equal size (ghostel-terminal-size))))
+    (let* ((buffer (current-buffer))
+           (ordered-resize (eq ghostel--terminal-stream-resize-buffer buffer))
+           (same-size (equal size (ghostel-terminal-size))))
       ;; An unchanged size still passes on the cell size in pixels.
       (ghostel--set-size-with-cell-dims ghostel--term (cdr size) (car size))
       (cond
-       (same-size (ghostel--invalidate))
-       ((eq ghostel--input-mode 'line)
+       ((and same-size (not ordered-resize)) (ghostel--invalidate))
+       ((and (eq ghostel--input-mode 'line) (not ordered-resize))
         (setq ghostel--pending-redraw t
               ghostel--force-next-redraw t)
         (unless (ghostel--maybe-defer-redraw buffer)
@@ -4361,21 +4575,73 @@ these callbacks; their committed renderer parses PTY output directly."
           t)))))
 
 (defun ghostel--events-filter (pipe output)
-  "Process native PTY events received from PIPE.
-OUTPUT is a byte string containing one or more Lisp forms.  Forms
-are evaluated in the pipe's live Ghostel buffer; incomplete trailing
-input is kept on PIPE until more data arrives.
-A framed exit marker stores the child's status on PIPE before closing
-it so its sentinel runs the normal exit cleanup."
+  "Process native event OUTPUT received from PIPE."
+  (if (process-get pipe 'ghostel--event-source)
+      (ghostel--drain-events pipe nil)
+    (ghostel--dispatch-native-events pipe output)))
+
+(defun ghostel--bind-native-event-source (pipe term)
+  "Attach TERM's native event source to PIPE; return nil for an older module."
+  (when-let* (((fboundp 'ghostel--native-event-source))
+              (source (ghostel--native-event-source term)))
+    (process-put pipe 'ghostel--event-source source)
+    (set-process-sentinel pipe #'ghostel--native-event-sentinel)
+    t))
+
+(defun ghostel--native-event-sentinel (pipe _event)
+  "Drain PIPE after the producer closes its wake channel."
+  (unless (process-live-p pipe)
+    (ghostel--drain-events pipe t)))
+
+(defun ghostel--drain-events (pipe ended)
+  "Run the native event pump for PIPE, passing its ENDED state."
+  (when-let* ((source (process-get pipe 'ghostel--event-source)))
+    (condition-case err
+        (ghostel--drain-native-events
+         source (apply-partially #'ghostel--native-event pipe) ended)
+      ((error quit)
+       (ghostel--finish-native-events pipe (error-message-string err))
+       (when (eq (car err) 'quit) (signal (car err) (cdr err)))))))
+
+(defun ghostel--native-event (pipe kind &optional first second)
+  "Dispatch a native event of KIND from PIPE, with FIRST and SECOND values."
+  (pcase kind
+    (:batch
+     (when (buffer-live-p (process-buffer pipe))
+       (ghostel--dispatch-native-events
+        pipe first (if (process-get pipe 'ghostel-stream-close) :stream :pty))))
+    (:pty-exit
+     (when (equal first (process-get pipe 'ghostel--native-pid))
+       (process-put pipe 'ghostel--exit-status second)
+       (ghostel--finish-native-events pipe "finished\n")))
+    (:stream-done (ghostel--terminal-stream-finish pipe first second))
+    (:ended (ghostel--finish-native-events pipe "Native event pipe closed"))))
+
+(defun ghostel--finish-native-events (pipe reason)
+  "Release PIPE with REASON, preserving any recorded exit status."
+  (when (process-get pipe 'ghostel--event-source)
+    (if (process-get pipe 'ghostel-stream-close)
+        (ghostel--terminal-stream-finish pipe nil reason)
+      (process-put pipe 'ghostel--event-source nil)
+      (set-process-sentinel pipe #'ignore)
+      (delete-process pipe)
+      (ghostel--native-process-sentinel pipe reason))))
+
+(defun ghostel--dispatch-native-events (pipe output &optional source)
+  "Read native event forms from PIPE's OUTPUT in its terminal buffer.
+SOURCE is `:stream' or `:pty' for complete native batches, nil for a
+legacy PTY pipe that sends events directly."
   (let* ((buffer (process-buffer pipe))
-         (str (concat (process-get pipe 'ghostel--event-buf) output))
+         (stream (eq source :stream))
+         (str (if source output (concat (process-get pipe 'ghostel--event-buf) output)))
          (len (length str))
          (offset 0)
          done
          should-invalidate)
-    (while (and (not done) (< offset len))
+    (while (and (not done) (< offset len)
+                (or (not source) (process-get pipe 'ghostel--event-source)))
       (cond
-       ((= (aref str offset) ?\x1e)
+       ((and (not source) (= (aref str offset) ?\x1e))
         (let ((end (string-match "\n" str offset))
               (next (string-match ghostel--native-exit-marker-prefix
                                   str (1+ offset))))
@@ -4413,35 +4679,45 @@ it so its sentinel runs the normal exit cleanup."
                (next (cdr result)))
           (if (eq event :incomplete)
               (progn
-                ;; This state belongs to the event stream, not whichever buffer
-                ;; Emacs happened to have current for the filter call.
-                (process-put pipe 'ghostel--event-buf (substring str offset))
+                (unless source
+                  (process-put pipe 'ghostel--event-buf (substring str offset)))
                 (setq done t
                       offset len))
-            (process-put pipe 'ghostel--event-buf nil)
+            (unless source (process-put pipe 'ghostel--event-buf nil))
             (when (buffer-live-p buffer)
-              (setq should-invalidate t)
-              (when event
-                (with-current-buffer buffer
-                  (condition-case err
-                      (save-current-buffer
-                        (if (and (consp event)
-                                 (eq (car event)
-                                     'ghostel--native-transport-output))
-                            (let ((args (cdr event)))
-                              (when (and (consp args)
-                                         (integerp (car args))
-                                         (consp (cdr args))
-                                         (stringp (cadr args))
-                                         (null (cddr args)))
-                                (ghostel--native-transport-output
-                                 (car args) (cadr args))))
-                          (eval event t)))
-                    (error
-                     (message "ghostel: error handling event %S: %S"
-                              event err)))))))
+              (if stream
+                  (with-current-buffer buffer
+                    (when (and (eq pipe ghostel--terminal-stream-process)
+                               (process-get pipe 'ghostel--event-source)
+                               (process-get pipe 'ghostel--event-term)
+                               (eq (process-get pipe 'ghostel--stream-renderer-term)
+                                   ghostel--term)
+                               (save-current-buffer
+                                 (ghostel--terminal-stream-event pipe event)))
+                      (setq should-invalidate t)))
+                (setq should-invalidate t)
+                (when event
+                  (with-current-buffer buffer
+                    (condition-case err
+                        (save-current-buffer
+                          (if (and (consp event)
+                                   (eq (car event)
+                                       'ghostel--native-transport-output))
+                              (let ((args (cdr event)))
+                                (when (and (consp args)
+                                           (integerp (car args))
+                                           (consp (cdr args))
+                                           (stringp (cadr args))
+                                           (null (cddr args)))
+                                  (ghostel--native-transport-output
+                                   (car args) (cadr args))))
+                            (eval event t)))
+                      (error
+                       (message "ghostel: error handling event %S: %S"
+                                event err))))))))
             (setq offset next)))))
-    (when (and should-invalidate (buffer-live-p buffer))
+    (when (and should-invalidate (buffer-live-p buffer)
+               (or (not source) (process-get pipe 'ghostel--event-source)))
       (with-current-buffer buffer
         (ghostel--invalidate)))))
 
@@ -4813,7 +5089,8 @@ the child handle even after the terminal buffer is killed."
     (process-put pipe 'ghostel-native-pty t)
     (setq ghostel--pid (ghostel--native-child-pid child))
     (process-put pipe 'ghostel--native-pid ghostel--pid)
-    (set-process-sentinel pipe #'ghostel--native-process-sentinel)
+    (unless (ghostel--bind-native-event-source pipe ghostel--term)
+      (set-process-sentinel pipe #'ghostel--native-process-sentinel))
     (add-hook 'kill-buffer-hook #'ghostel--kill-native-process-hook nil t)
     pipe))
 
@@ -5447,20 +5724,28 @@ and when a redraw-inhibit hook asks; the grid is then rendered directly."
   (with-current-buffer buffer
     (when (and ghostel--pending-redraw ghostel--term)
       (let ((inhibit-read-only t)
-            (inhibit-modification-hooks t))
-        (when (with-selected-window (or (ghostel--get-render-window buffer)
-                                        (selected-window))
-                (with-current-buffer buffer
-                  (ghostel--redraw
-                   ghostel--term
-                   (or ghostel-full-redraw
-                       ghostel--repair-pending
-                       (eq ghostel--input-mode 'line))
-                   t)))
-          (setq ghostel--pending-redraw nil
-                ghostel--force-next-redraw nil
-                ghostel--repair-pending nil)
-          (ghostel--schedule-link-detection))))))
+            (inhibit-modification-hooks t)
+            (input (and (eq ghostel--terminal-stream-resize-buffer buffer)
+                        (eq ghostel--input-mode 'line)
+                        (ghostel--line-mode-snapshot))))
+        (unwind-protect
+            (when (with-selected-window (or (ghostel--get-render-window buffer)
+                                            (selected-window))
+                    (with-current-buffer buffer
+                      (ghostel--redraw
+                       ghostel--term
+                       (or ghostel-full-redraw
+                           ghostel--repair-pending
+                           (eq ghostel--input-mode 'line))
+                       t)))
+              (setq ghostel--pending-redraw nil
+                    ghostel--force-next-redraw nil
+                    ghostel--repair-pending nil)
+              (ghostel--schedule-link-detection))
+          (when (and input (not (ghostel--line-mode-restore input)))
+            (let ((bytes (plist-get input :input)))
+              (unless (string-empty-p bytes)
+                (ghostel--write-pty ghostel--term bytes)))))))))
 
 (defun ghostel--maybe-defer-redraw (buffer)
   "Defer BUFFER's redraw if a `ghostel-inhibit-redraw-functions' hook asks.
@@ -6249,6 +6534,7 @@ spawn after initialization.  With BRIDGED non-nil none will be, and
                 (file-remote-p default-directory)
                 (file-directory-p default-directory))
       (user-error "Ghostel: directory %s does not exist" default-directory))
+    (ghostel--close-current-terminal-stream)
     (when (process-live-p ghostel--process)
       (user-error "Buffer %s already has a running ghostel process"
                   (buffer-name buffer)))
@@ -6355,23 +6641,36 @@ spawn after initialization.  With BRIDGED non-nil none will be, and
                           (concat "ghostty " ghostel--ghostty-version)))))
 
 (defun ghostel--renderer-reload-native-session-p (buffer)
-  "Return non-nil when BUFFER still owns a live native-PTY session."
+  "Return non-nil when BUFFER still owns a live native PTY or stream session."
   (and (buffer-live-p buffer)
        (with-current-buffer buffer
          (and (derived-mode-p 'ghostel-mode)
               ghostel--term
               (not (eq ghostel--input-mode 'line))
-              (processp ghostel--process)
-              (process-live-p ghostel--process)
-              (process-get ghostel--process 'ghostel-native-pty)
-              (integerp ghostel--pid)
-              (equal ghostel--pid
-                     (process-get ghostel--process 'ghostel--native-pid))
-              (or (not ghostel--native-transport-term)
-                  (ghostel--native-transport-term-for-process))
-              (or (not ghostel--pty-out-function)
-                  (eq ghostel--pty-out-function
-                      #'ghostel--native-transport-write))))))
+              (or
+               (and (processp ghostel--process)
+                    (process-live-p ghostel--process)
+                    (process-get ghostel--process 'ghostel-native-pty)
+                    (integerp ghostel--pid)
+                    (equal ghostel--pid
+                           (process-get ghostel--process 'ghostel--native-pid))
+                    (or (not ghostel--native-transport-term)
+                        (ghostel--native-transport-term-for-process))
+                    (or (not ghostel--pty-out-function)
+                        (eq ghostel--pty-out-function
+                            #'ghostel--native-transport-write)))
+               (and ghostel--terminal-stream-process
+                    (processp ghostel--terminal-stream-process)
+                    (process-live-p ghostel--terminal-stream-process)
+                    (eq (process-buffer ghostel--terminal-stream-process)
+                        (current-buffer))
+                    (process-get ghostel--terminal-stream-process
+                                 'ghostel--event-source)
+                    (process-get ghostel--terminal-stream-process
+                                 'ghostel--event-term)
+                    (eq (process-get ghostel--terminal-stream-process
+                                     'ghostel--stream-renderer-term)
+                        ghostel--term)))))))
 
 (defun ghostel--renderer-reload-session-info (buffer)
   "Describe whether BUFFER can take part in an in-process renderer reload.
@@ -6382,6 +6681,47 @@ Return a plist for a live native session or a human-readable skip reason."
      ((not ghostel--term) "no native renderer")
      ((eq ghostel--input-mode 'line)
       "active line-mode input is not safe to replace")
+     ((and ghostel--terminal-stream-process
+           (not ghostel--process))
+      (let ((pipe ghostel--terminal-stream-process)
+            (worker (process-get ghostel--terminal-stream-process
+                                 'ghostel--event-term)))
+        (cond
+         ((not (processp pipe)) "native stream pipe is unavailable")
+         ((not (process-live-p pipe)) "native stream has closed")
+         ((not (eq (process-buffer pipe) (current-buffer)))
+          "native stream pipe no longer matches its terminal buffer")
+         ((not (process-get pipe 'ghostel--event-source))
+          "native stream event source is unavailable")
+         ((not worker) "native stream worker is unavailable")
+         ((not (eq (process-get pipe 'ghostel--stream-renderer-term)
+                   ghostel--term))
+          "stream renderer no longer matches its terminal handle")
+         ((not (ghostel--native-handoff-version-p ghostel--term))
+          "source stream renderer generation lacks handoff protocol v2")
+         ((not (ghostel--native-handoff-version-p worker))
+          "native stream worker generation lacks handoff protocol v2")
+         (t
+          (list :kind :stream
+                :buffer (current-buffer)
+                :pipe pipe
+                :pid nil
+                :term ghostel--term
+                :old-transport nil
+                :transport worker
+                :capture (eq ghostel--term worker)
+                :pty-out ghostel--pty-out-function
+                :resize-function ghostel--resize-function
+                :send-files-function ghostel--send-files-function
+                :event-source (process-get pipe 'ghostel--event-source)
+                :stream-renderer-term
+                (process-get pipe 'ghostel--stream-renderer-term)
+                :socket (process-get pipe 'ghostel-stream-socket)
+                :stream-message (process-get pipe 'ghostel-stream-message)
+                :stream-control (process-get pipe 'ghostel-stream-control)
+                :stream-close (process-get pipe 'ghostel-stream-close)
+                :settings (ghostel--renderer-reload-settings))))))
+     ((not ghostel--process) "not backed by a native PTY or stream")
      ((not (processp ghostel--process)) "not backed by a native PTY")
      ((not (process-get ghostel--process 'ghostel-native-pty))
       "uses an Emacs-owned or custom process")
@@ -6403,7 +6743,8 @@ Return a plist for a live native session or a human-readable skip reason."
                     #'ghostel--native-transport-write)))
       "has a custom PTY output function")
      (t
-      (list :buffer buffer
+      (list :kind :pty
+            :buffer buffer
             :pipe ghostel--process
             :pid ghostel--pid
             :term ghostel--term
@@ -6453,21 +6794,56 @@ TRANSPORT may be nil for a first migration, where RENDERER owns both roles."
         (pid (plist-get plan :pid)))
     (and (buffer-live-p buffer)
          (with-current-buffer buffer
-           (and (derived-mode-p 'ghostel-mode)
-                (not (eq ghostel--input-mode 'line))
-                (eq ghostel--process pipe)
-                (process-live-p pipe)
-                (process-get pipe 'ghostel-native-pty)
-                (eq ghostel--term (plist-get plan :term))
-                (equal ghostel--pid pid)
-                (equal (process-get pipe 'ghostel--native-pid) pid)
-                (eq ghostel--native-transport-term
+           (pcase (or (plist-get plan :kind) :pty)
+             (:stream
+              (and (derived-mode-p 'ghostel-mode)
+                   (not (eq ghostel--input-mode 'line))
+                   (not ghostel--process)
+                   (eq ghostel--terminal-stream-process pipe)
+                   (process-live-p pipe)
+                   (eq (process-buffer pipe) (current-buffer))
+                   (eq (process-get pipe 'ghostel--event-source)
+                       (plist-get plan :event-source))
+                   (process-get pipe 'ghostel--event-source)
+                   (eq (process-get pipe 'ghostel--event-term)
+                       (plist-get plan :transport))
+                   (eq (process-get pipe 'ghostel--stream-renderer-term)
+                       ghostel--term)
+                   (eq ghostel--term (plist-get plan :term))
+                   (not ghostel--native-transport-term)
+                   (eq (process-get pipe 'ghostel-stream-socket)
+                       (plist-get plan :socket))
+                   (eq (process-get pipe 'ghostel-stream-message)
+                       (plist-get plan :stream-message))
+                   (eq (process-get pipe 'ghostel-stream-control)
+                       (plist-get plan :stream-control))
+                   (eq (process-get pipe 'ghostel-stream-close)
+                       (plist-get plan :stream-close))
+                   (ghostel--renderer-reload-handoff-pair-p
+                    (plist-get plan :term)
+                    (plist-get plan :transport))
+                   (eq ghostel--pty-out-function
+                       (plist-get plan :pty-out))
+                   (eq ghostel--resize-function
+                       (plist-get plan :resize-function))
+                   (eq ghostel--send-files-function
+                       (plist-get plan :send-files-function))))
+             (:pty
+              (and (derived-mode-p 'ghostel-mode)
+                   (not (eq ghostel--input-mode 'line))
+                   (eq ghostel--process pipe)
+                   (process-live-p pipe)
+                   (process-get pipe 'ghostel-native-pty)
+                   (eq ghostel--term (plist-get plan :term))
+                   (equal ghostel--pid pid)
+                   (equal (process-get pipe 'ghostel--native-pid) pid)
+                   (eq ghostel--native-transport-term
+                       (plist-get plan :old-transport))
+                   (ghostel--renderer-reload-handoff-pair-p
+                    (plist-get plan :term)
                     (plist-get plan :old-transport))
-                (ghostel--renderer-reload-handoff-pair-p
-                 (plist-get plan :term)
-                 (plist-get plan :old-transport))
-                (eq ghostel--pty-out-function
-                    (plist-get plan :pty-out)))))))
+                   (eq ghostel--pty-out-function
+                       (plist-get plan :pty-out)))))))))
 
 (defun ghostel--renderer-reload-local-state (buffer)
   "Return the renderer-owned buffer-local state copied from BUFFER."
@@ -6572,17 +6948,29 @@ Return nil on success, otherwise a reason suitable for the user-facing report."
                         ;; No hooks or renderer work between the native
                         ;; commit and these buffer-local routing/handle
                         ;; assignments.
-                        (setq ghostel--term candidate
-                              ghostel--native-transport-term
-                              (plist-get plan :transport)
-                              ghostel--pty-out-function
-                              #'ghostel--native-transport-write
-                              ghostel--query-font-cache (nth 0 renderer-state)
-                              ghostel--rendered-font (nth 1 renderer-state)
-                              ghostel--kitty-image-cache (nth 2 renderer-state)
-                              ghostel--term-rows (nth 3 renderer-state)
-                              ghostel--term-cols (nth 4 renderer-state)
-                              ghostel--given-size (nth 5 renderer-state))
+                        (if (eq (or (plist-get plan :kind) :pty) :stream)
+                            (progn
+                              (setq ghostel--term candidate
+                                    ghostel--query-font-cache (nth 0 renderer-state)
+                                    ghostel--rendered-font (nth 1 renderer-state)
+                                    ghostel--kitty-image-cache (nth 2 renderer-state)
+                                    ghostel--term-rows (nth 3 renderer-state)
+                                    ghostel--term-cols (nth 4 renderer-state)
+                                    ghostel--given-size (nth 5 renderer-state))
+                              (process-put
+                               (plist-get plan :pipe)
+                               'ghostel--stream-renderer-term candidate))
+                          (setq ghostel--term candidate
+                                ghostel--native-transport-term
+                                (plist-get plan :transport)
+                                ghostel--pty-out-function
+                                #'ghostel--native-transport-write
+                                ghostel--query-font-cache (nth 0 renderer-state)
+                                ghostel--rendered-font (nth 1 renderer-state)
+                                ghostel--kitty-image-cache (nth 2 renderer-state)
+                                ghostel--term-rows (nth 3 renderer-state)
+                                ghostel--term-cols (nth 4 renderer-state)
+                                ghostel--given-size (nth 5 renderer-state)))
                         (setq committed t)
                         (setf (plist-get plan :committed) t
                               (plist-get plan :captured) nil)
