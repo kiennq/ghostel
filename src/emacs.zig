@@ -304,8 +304,9 @@ pub const Env = struct {
         const required: usize = @intCast(len);
 
         if (buf.* == null or buf.*.?.len < required) {
+            const replacement = try alloc.alloc(u8, required);
             if (buf.*) |b| alloc.free(b);
-            buf.* = try alloc.alloc(u8, required);
+            buf.* = replacement;
         }
 
         if (!self.raw.copy_string_contents.?(self.raw, str, buf.*.?.ptr, &len)) {
@@ -542,6 +543,17 @@ pub const Env = struct {
 // ---------------------------------------------------------------------------
 
 const interned_symbols = [_][:0]const u8{
+    ":batch",
+    ":ended",
+    ":open",
+    ":wire",
+    ":pty-exit",
+    ":stream-done",
+    ":tcp",
+    ":named-pipe",
+    ":emacs-stream",
+    ":message",
+    ":close",
     ":ascent",
     ":background",
     ":color",
@@ -635,6 +647,7 @@ const interned_symbols = [_][:0]const u8{
     "ghostel--term-cols",
     "ghostel--term-rows",
     "ghostel--native-transport-term",
+    "ghostel--terminal-stream-process",
     "ghostel--update-directory",
     "ghostel-bold",
     "ghostel-comint--update-dir",
@@ -689,6 +702,7 @@ const interned_symbols = [_][:0]const u8{
     "quit",
     "remhash",
     "reverse",
+    "nreverse",
     "run-at-time",
     "selected-window",
     "set",

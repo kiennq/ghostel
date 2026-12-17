@@ -2332,10 +2332,10 @@ to your config.
 | =M-x ghostel-sync-theme=               | Re-sync the color palette after a theme change.                           |
 | =M-x ghostel-ssh-clear-terminfo-cache= | Clear the outbound-ssh terminfo install cache (force re-probe).           |
 | =M-x ghostel-download-module=          | Download the pre-built native module.                                     |
-| =M-x ghostel-reload-module=            | Reload the native module, preserving compatible native PTY sessions.      |
+| =M-x ghostel-reload-module=            | Reload the native module, preserving compatible native sessions.          |
 | =M-x ghostel-module-compile=           | Compile the native module from source.                                    |
 
-=M-x ghostel-reload-module= migrates supported native PTY sessions in the current Emacs without closing their buffers or restarting their shells. The existing reader thread stays in place and calls the new module's terminal parser. Emacs-owned PTYs, dead or incompatible native generations, and active line-mode input are skipped. Both generations must support the same handoff protocol. If Emacs is running an older dyn-loader without native handoff support, restart it once after installing the updated bundle.
+=M-x ghostel-reload-module= migrates supported native PTY and bridged WebSocket sessions without closing their buffers, restarting their shells, or reconnecting. The existing reader thread stays in place and calls the new module's terminal parser. Emacs-owned PTYs, dead or incompatible native generations, and active line-mode input are skipped. Both generations must support the same handoff protocol. If Emacs is running an older dyn-loader without native handoff support, restart it once after installing the updated bundle.
 
 =C-u M-x ghostel-reload-module= closes live sessions before reloading. After a successful download, =ghostel-download-module= uses the session-preserving reload. If the running module cannot be safely reloaded, the download stays installed and existing sessions keep running.
 
