@@ -736,11 +736,12 @@ fn readOncePosix(
     if (stop.load(.seq_cst)) return error.Stopped;
 
     const timeout_ms: i64 = poll_interval_ms;
+    var buffers = [_][]u8{buffer};
     const result = io.operateTimeout(
         .{
             .net_read = .{
                 .socket_handle = stream.socket.handle,
-                .data = &.{buffer},
+                .data = &buffers,
             },
         },
         .{ .duration = .{
