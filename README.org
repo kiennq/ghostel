@@ -201,6 +201,21 @@ need [[https://ziglang.org/][Zig]] 0.17.x - other minor versions will not build.
 
 =:lisp-dir "lisp"= is only required on Emacs < 31.1.
 
+** Rexel extension
+
+Rexel is vendored as an optional extension for attaching to Rex sessions.
+It requires Ghostel 0.70.0 or later and a Rex server:
+
+#+begin_src emacs-lisp
+(use-package rexel
+  :vc (:url "https://github.com/kiennq/ghostel"
+       :lisp-dir "extensions/rexel"
+       :rev :newest))
+#+end_src
+
+See [[file:extensions/rexel/README.md][extensions/rexel]] for manual
+installation and Windows named-pipe setup.
+
 ** use-package with =:load-path=
 
 #+begin_src emacs-lisp
