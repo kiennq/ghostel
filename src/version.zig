@@ -2,7 +2,7 @@ const std = @import("std");
 
 /// Module version — single source of truth for src/module.zig and build.zig.
 /// Keep in sync with `version` in build.zig.zon and `Version:` in lisp/ghostel.el.
-pub const version = "0.69.0";
+pub const version = "0.70.0";
 
 pub fn selectBuildVersion(override: ?[]const u8) []const u8 {
     const value = override orelse return version;

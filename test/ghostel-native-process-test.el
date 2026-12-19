@@ -61,7 +61,7 @@ newline once the marker is on screen."
            (pipe (make-pipe-process
                   :name "ghostel-native-command-test"
                   :buffer (current-buffer)
-                  ;; The event filter records the framed reaper status
+                  ;; The event filter records the reaper status
                   ;; before deleting the pipe.
                   :filter (lambda (pipe output)
                             (ghostel--events-filter pipe output)
@@ -73,6 +73,7 @@ newline once the marker is on screen."
             (let ((spawn (lambda ()
                            (let ((child (ghostel--spawn-native-process
                                          ghostel--term command pipe)))
+                             (ghostel--bind-native-event-source pipe ghostel--term)
                              (process-put pipe 'ghostel--native-child child)
                              (process-put pipe 'ghostel--native-pid
                                           (ghostel--native-child-pid child))))))
@@ -571,7 +572,7 @@ must not leave a poisoned tail on the pipe."
                        (reverse titles)))))))
 
 (defun ghostel-test-native-process--event-backpressure ()
-  "Check terminal access and buffer teardown without draining a full event pipe."
+  "Check terminal access and teardown before Emacs drains a large event batch."
   (ghostel-test--with-terminal-buffer (buf term 24 80 1000)
     (let* ((directory (make-temp-file "ghostel-native-events-" t))
            (ready (expand-file-name "ready" directory))
@@ -583,11 +584,11 @@ must not leave a poisoned tail on the pipe."
                       "write_all(b'\\x1b]52;c;' + b'm' * (512 * 1024) + b'\\x1b\\\\')"
                       "pathlib.Path(sys.argv[2]).touch()")
                     "\n"))
-           chunks
+           wakes batches
            (pipe (make-pipe-process
                   :name "ghostel-native-events" :buffer buf :noquery t
                   :filter (lambda (process output)
-                            (push output chunks)
+                            (push output wakes)
                             (ghostel--events-filter process output)))))
       (unwind-protect
           (progn
@@ -596,6 +597,7 @@ must not leave a poisoned tail on the pipe."
                     term (list (ghostel-test--python) "-u" "-c" script
                                (ghostel-test--fixture-directory) ready)
                     pipe)))
+              (ghostel--bind-native-event-source pipe term)
               (process-put pipe 'ghostel--native-child child)
               (process-put pipe 'ghostel--native-pid
                            (ghostel--native-child-pid child)))
@@ -616,13 +618,20 @@ must not leave a poisoned tail on the pipe."
             (should (process-live-p pipe))
 
             ;; Resume draining: the complete OSC event must precede the status.
-            (ghostel-test--wait-until
-             (lambda () (not (process-live-p pipe))) pipe 5)
+            (let ((dispatch (symbol-function 'ghostel--native-event)))
+              (cl-letf (((symbol-function 'ghostel--native-event)
+                         (lambda (process kind &optional first second)
+                           (when (and (eq process pipe) (eq kind :batch))
+                             (push first batches))
+                           (funcall dispatch process kind first second))))
+                (ghostel-test--wait-until
+                 (lambda () (not (process-live-p pipe))) pipe 5)))
             (should (integerp (process-get pipe 'ghostel--exit-status)))
+            (should (cl-every (lambda (wake) (string-match-p "\\`!+\\'" wake)) wakes))
             (should (string-search
                      (concat "(ghostel--osc52-handle \"c\" \""
                              (make-string (* 512 1024) ?m) "\")")
-                     (apply #'concat (nreverse chunks)))))
+                     (apply #'concat (nreverse batches)))))
         (when-let* ((child (process-get pipe 'ghostel--native-child)))
           (ghostel--terminate-native-child child))
         (when (process-live-p pipe) (delete-process pipe))
@@ -630,7 +639,7 @@ must not leave a poisoned tail on the pipe."
         (delete-directory directory t)))))
 
 (ert-deftest ghostel-test-native-process-event-pipe-backpressure ()
-  "A full pipe cannot deadlock terminal access or buffer kill, or lose events."
+  "A pending native event batch cannot deadlock teardown or lose exit status."
   :tags '(native)
   ;; An Emacs timer cannot interrupt a native mutex wait. Keep the timeout
   ;; in a separate Emacs so a regression fails instead of hanging the suite.
@@ -701,6 +710,10 @@ must not leave a poisoned tail on the pipe."
                        (lambda (_term _command process)
                          (setq pipe process)
                          child))
+                      ((symbol-function 'ghostel--native-event-source)
+                       (lambda (term)
+                         (should (eq term 'fake-term))
+                         'fake-source))
                       ((symbol-function 'ghostel--native-child-pid)
                        (lambda (handle)
                          (should (eq handle child))
@@ -715,6 +728,7 @@ must not leave a poisoned tail on the pipe."
                 (should (eq process pipe))
                 (should (process-get process 'ghostel-native-pty))
                 (should (eq (process-get process 'ghostel--native-child) child))
+                (should (eq (process-get process 'ghostel--event-source) 'fake-source))
                 (should (equal (process-get process 'ghostel--native-pid) 1234))
                 (should (equal ghostel--pid 1234))
                 (set-process-sentinel process #'ignore)))))
