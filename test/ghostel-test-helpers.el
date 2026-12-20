@@ -281,8 +281,8 @@ BUFFER defaults to the current buffer."
         ;; Let the native reaper finish with its wake pipe before Emacs
         ;; can reuse the pipe's descriptor for the next fixture.
         (when (and (process-live-p pipe)
-                   (process-get pipe 'ghostel-native-pty)
-                   (process-get pipe 'ghostel--event-source))
+                   (eq (process-get pipe 'ghostel--connection-kind) :pty)
+                   (process-get pipe 'ghostel--connection-handle))
           (ignore-errors
             (ghostel-test--wait-until (lambda () (not (process-live-p pipe)))
                                       pipe 5)))

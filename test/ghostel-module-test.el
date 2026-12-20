@@ -857,7 +857,7 @@ auto-execution (e.g. byte-compile) only warns."
         (should (member ghostel--module-id
                         (ghostel--loader-loaded-modules)))
         (should (fboundp 'ghostel--new))
-        (should (fboundp 'ghostel--spawn-native-process))))))
+        (should (fboundp 'ghostel--open-connection))))))
 
 (ert-deftest ghostel-test-download-module-default-rejects-too-old-version ()
   "The default version prompt rejects versions below the supported minimum."
@@ -1513,7 +1513,7 @@ auto-execution (e.g. byte-compile) only warns."
                     ghostel--pid 4242
                     ghostel-query-before-killing nil)
         (when native-pty
-          (process-put proc 'ghostel-native-pty t)
+          (process-put proc 'ghostel--connection-kind :pty)
           (process-put proc 'ghostel--native-pid 4242))
         (cl-letf (((symbol-function 'yes-or-no-p) #'always)
                   ((symbol-function 'ghostel--download-module) #'always)

@@ -75,7 +75,7 @@ COUNT is the minimum number of occurrences, defaulting to one."
                       :buffer buffer
                       :noquery t
                       :sentinel #'ignore))
-          (process-put pipe 'ghostel-native-pty t)
+          (process-put pipe 'ghostel--connection-kind :pty)
           (process-put pipe 'ghostel--native-pid 4242)
           (with-current-buffer buffer
             (ghostel-mode)
@@ -477,46 +477,6 @@ COUNT is the minimum number of occurrences, defaulting to one."
       (when (buffer-live-p buffer)
         (kill-buffer buffer)))))
 
-(ert-deftest ghostel-test-v2-transport-output-never-uses-legacy-raw-handler ()
-  "A protocol-v2 worker's PTY output is parsed by the boxed renderer, not Lisp raw-output."
-  (let* ((buffer (generate-new-buffer " *ghostel-reload-v2-output*"))
-         (calls 0)
-         (pid 4244)
-         pipe)
-    (unwind-protect
-        (progn
-          (setq pipe (make-pipe-process
-                      :name "ghostel-reload-v2-output"
-                      :buffer buffer
-                      :noquery t
-                      :sentinel #'ignore))
-          (process-put pipe 'ghostel-native-pty t)
-          (process-put pipe 'ghostel--native-pid pid)
-          (with-current-buffer buffer
-            (ghostel-mode)
-            (setq-local ghostel--process pipe
-                        ghostel--pid pid
-                        ghostel--term 'candidate-term
-                        ghostel--native-transport-term 'v2-transport
-                        ghostel--pty-out-function
-                        #'ghostel--native-transport-write)
-            (cl-letf (((symbol-function 'ghostel--handoff-version)
-                       (lambda (term)
-                         (and (eq term 'v2-transport) 2)))
-                      ((symbol-function 'ghostel-write-output)
-                       (lambda (&rest _)
-                         (setq calls (1+ calls)))))
-              (should-not
-               (ghostel--native-transport-output
-                pid
-                (base64-encode-string
-                 (encode-coding-string "GHOSTEL_V2_RAW" 'utf-8) t)))
-              (should (= calls 0)))))
-      (when (and pipe (process-live-p pipe))
-        (delete-process pipe))
-      (when (buffer-live-p buffer)
-        (kill-buffer buffer)))))
-
 (ert-deftest ghostel-test-reload-module-preflight-before-reload ()
   "Missing handoff support fails before reload without closing a session."
   (let ((buffer (generate-new-buffer " *ghostel-reload-preflight*"))
@@ -529,7 +489,7 @@ COUNT is the minimum number of occurrences, defaulting to one."
                       :buffer buffer
                       :noquery t
                       :sentinel #'ignore))
-          (process-put pipe 'ghostel-native-pty t)
+          (process-put pipe 'ghostel--connection-kind :pty)
           (process-put pipe 'ghostel--native-pid 4242)
           (with-current-buffer buffer
             (ghostel-mode)
@@ -549,47 +509,6 @@ COUNT is the minimum number of occurrences, defaulting to one."
             (should-not reloaded)
             (should (buffer-live-p buffer))
             (should (process-live-p pipe))))
-      (when (and pipe (process-live-p pipe))
-        (delete-process pipe))
-      (when (buffer-live-p buffer)
-        (kill-buffer buffer)))))
-
-(ert-deftest ghostel-test-legacy-v1-native-transport-output-decodes-full-frame ()
-  "A full 4 MiB legacy-v1 staged frame decodes without a whole-payload regexp."
-  (let* ((buffer (generate-new-buffer " *ghostel-transport-frame*"))
-         (payload (encode-coding-string
-                   (make-string (* 4 1024 1024) ?x) 'binary))
-         (encoded (base64-encode-string payload t))
-         (calls 0)
-         received
-         pipe)
-    (unwind-protect
-        (progn
-          (setq pipe (make-pipe-process
-                      :name "ghostel-transport-frame"
-                      :buffer buffer
-                      :noquery t
-                      :sentinel #'ignore))
-          (process-put pipe 'ghostel-native-pty t)
-          (process-put pipe 'ghostel--native-pid 4243)
-          (with-current-buffer buffer
-            (ghostel-mode)
-            (setq-local ghostel--process pipe
-                        ghostel--pid 4243
-                        ghostel--native-transport-term 'test-transport)
-            (cl-letf (((symbol-function 'ghostel-write-output)
-                       (lambda (bytes &optional _no-reply)
-                         (setq calls (1+ calls)
-                               received bytes)))
-                      ((symbol-function 'ghostel--handoff-version)
-                      (lambda (term)
-                        (and (eq term 'test-transport) 1)))
-                      ((symbol-function 'ghostel--invalidate) #'ignore))
-              (should (ghostel--native-transport-output 4243 encoded))
-              (should (= calls 1))
-              (should (= (length received) (length payload)))
-              (should (= (aref received 0) ?x))
-              (should (= (aref received (1- (length received))) ?x)))))
       (when (and pipe (process-live-p pipe))
         (delete-process pipe))
       (when (buffer-live-p buffer)
@@ -619,7 +538,7 @@ COUNT is the minimum number of occurrences, defaulting to one."
                                 ghostel--handoff-cancel))
               (should (fboundp function)))
             (should (= 2 (ghostel--handoff-version original-term)))
-            (let ((child (process-get process 'ghostel--native-child)))
+            (let ((child (process-get process 'ghostel--connection-handle)))
               (should child)
               (should-not (ghostel--handoff-version child)))
             ;; Resolve the constructor's initial size before asking for a
@@ -713,22 +632,6 @@ COUNT is the minimum number of occurrences, defaulting to one."
                     (should (consp snapshot))
                     (should (eq 'light (nth 6 snapshot))))
                   (should-error (ghostel--handoff-snapshot second-term t))
-                  (ghostel--native-transport-output
-                   pid
-                   (base64-encode-string
-                    (encode-coding-string "GHOSTEL_V2_RAW" 'utf-8) t))
-                  (should-not
-                   (string-match-p
-                    "GHOSTEL_V2_RAW"
-                    (ghostel-test--terminal-text buffer)))
-                  (ghostel--native-transport-output
-                   (1+ pid)
-                   (base64-encode-string
-                    (encode-coding-string "GHOSTEL_STALE_RAW" 'utf-8) t))
-                  (should-not
-                   (string-match-p
-                    "GHOSTEL_STALE_RAW"
-                    (ghostel-test--terminal-text buffer)))
                   (ghostel--write-pty second-term post-bytes)
                   (ghostel-test-reload--wait-for-text
                    buffer process post-marker 2)
@@ -813,13 +716,6 @@ COUNT is the minimum number of occurrences, defaulting to one."
                         (buffer-local-value 'ghostel--process buffer)))
             (should (process-live-p process))
             (should (equal pid (process-get process 'ghostel--native-pid)))
-            (ghostel--native-transport-output
-             pid
-             (base64-encode-string
-              (encode-coding-string "GHOSTEL_UNTRACKED_RAW" 'utf-8) t))
-            (should-not
-             (string-match-p "GHOSTEL_UNTRACKED_RAW"
-                             (ghostel-test--terminal-text buffer)))
             (ghostel--write-pty original-term probe)
             (ghostel-test-reload--wait-for-text
              buffer process "GHOSTEL_RELOAD_ROLLBACK")

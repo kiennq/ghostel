@@ -65,8 +65,13 @@ pub fn build(b: *std.Build) void {
         .simd = ghostty_simd,
         .strip = strip_binaries,
     });
+    const websocket_dep = b.dependency("websocket", .{
+        .target = target,
+        .optimize = optimize,
+    });
 
     const ghostty_vt = ghostty_dep.module("ghostty-vt");
+    const websocket_mod = websocket_dep.module("websocket");
 
     const translate_emacs = b.addTranslateC(.{
         .root_source_file = b.path("src/emacs.h"),
@@ -173,6 +178,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "emacs", .module = emacs_mod },
             .{ .name = "dyn_loader_abi", .module = dyn_loader_abi_mod },
             .{ .name = "ghostty-vt", .module = ghostty_vt },
+            .{ .name = "websocket", .module = websocket_mod },
             platform_c,
             .{ .name = "stb_image_c", .module = stb_image_c },
         },
@@ -190,6 +196,7 @@ pub fn build(b: *std.Build) void {
     });
     if (target_os == .windows) {
         target_lib.root_module.linkSystemLibrary("kernel32", .{});
+        target_lib.root_module.linkSystemLibrary("ws2_32", .{});
     }
     if (android_libc) |libc| {
         // Support 16kb page sizes, required for Android 15+.
@@ -250,6 +257,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "emacs", .module = emacs_mod },
             .{ .name = "dyn_loader_abi", .module = dyn_loader_abi_mod },
             .{ .name = "ghostty-vt", .module = ghostty_vt },
+            .{ .name = "websocket", .module = websocket_mod },
             platform_c,
             .{ .name = "stb_image_c", .module = stb_image_c },
         },
@@ -266,6 +274,7 @@ pub fn build(b: *std.Build) void {
     });
     if (target_os == .windows) {
         target_check_obj.root_module.linkSystemLibrary("kernel32", .{});
+        target_check_obj.root_module.linkSystemLibrary("ws2_32", .{});
     }
 
     const check = b.step("check", "Check that the loader and target modules compile");
@@ -298,6 +307,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "emacs", .module = emacs_mod },
             .{ .name = "dyn_loader_abi", .module = dyn_loader_abi_mod },
             .{ .name = "ghostty-vt", .module = ghostty_vt },
+            .{ .name = "websocket", .module = websocket_mod },
             platform_c,
             .{ .name = "stb_image_c", .module = stb_image_c },
         },
@@ -312,6 +322,7 @@ pub fn build(b: *std.Build) void {
     });
     if (target_os == .windows) {
         target_tests.root_module.linkSystemLibrary("kernel32", .{});
+        target_tests.root_module.linkSystemLibrary("ws2_32", .{});
     }
 
     const run_loader_tests = b.addRunArtifact(loader_tests);
@@ -342,13 +353,31 @@ pub fn build(b: *std.Build) void {
             .{ .name = "emacs", .module = emacs_mod },
             .{ .name = "emacs_c", .module = emacs_c },
             .{ .name = "ghostty-vt", .module = ghostty_vt },
+            .{ .name = "websocket", .module = websocket_mod },
             platform_c,
             .{ .name = "stb_image_c", .module = stb_image_c },
         },
     });
     addStbSupport(b, tests_mod);
+    if (target_os == .windows) tests_mod.linkSystemLibrary("ws2_32", .{});
     const tests = b.addTest(.{ .root_module = tests_mod });
     test_step.dependOn(&b.addRunArtifact(tests).step);
+
+    const websocket_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/WebSocket.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "websocket", .module = websocket_mod },
+            platform_c,
+        },
+    });
+    const websocket_tests = b.addTest(.{ .root_module = websocket_test_mod });
+    if (target_os == .windows) {
+        websocket_tests.root_module.linkSystemLibrary("ws2_32", .{});
+    }
+    test_step.dependOn(&b.addRunArtifact(websocket_tests).step);
 }
 
 fn addLoaderIncludes(mod: *std.Build.Module, emacs_include: std.Build.LazyPath) void {

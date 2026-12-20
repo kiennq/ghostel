@@ -201,6 +201,23 @@ need [[https://ziglang.org/][Zig]] 0.17.x - other minor versions will not build.
 
 =:lisp-dir "lisp"= is only required on Emacs < 31.1.
 
+** Rexel extension
+
+Rexel is vendored as an optional extension for attaching to Rex sessions.
+It uses Ghostel's generic connection API and supplies Rex-specific WebSocket
+configuration; Rex is not required by Ghostel core.  It requires Ghostel
+0.70.0 or later and a Rex server:
+
+#+begin_src emacs-lisp
+(use-package rexel
+  :vc (:url "https://github.com/kiennq/ghostel"
+       :lisp-dir "extensions/rexel"
+       :rev :newest))
+#+end_src
+
+See [[file:extensions/rexel/README.md][extensions/rexel]] for manual
+installation and Windows named-pipe setup.
+
 ** use-package with =:load-path=
 
 #+begin_src emacs-lisp
@@ -299,6 +316,67 @@ non-fatal because the inbox ConPTY fallback remains available.
 TRAMP remote terminals from Windows are limited to POSIX remotes.  They use
 TRAMP/ssh rather than local ConPTY, so the PTY lives on the remote host.  Dynamic
 window resizing for Windows-to-TRAMP terminals is not currently supported.
+
+* Generic connections and terminal streams
+:properties:
+:custom_id: generic-connection-api
+:description: One native connection API for sockets, pipes, processes, PTYs, and terminal buffers
+:end:
+#+cindex: generic connections
+
+The public opener is =ghostel-open-connection=.  =:endpoint= selects the byte
+source, =:terminal= optionally attaches a Ghostel buffer, =:framing= selects
+how bytes become messages or terminal output.  For terminal in-band control,
+=:control= is the delimiter specification, not a callback; =:on-control=
+receives the callback payload:
+
+#+begin_src emacs-lisp
+(ghostel-open-connection
+ :endpoint '(:tcp "127.0.0.1" 7297)
+ :terminal BUFFER-or-nil
+ :framing :raw
+ :control '(:delimited :start START :terminator END)
+ :on-control (lambda (connection control) ...)
+ :on-open (lambda (connection) ...)
+ :on-data (lambda (connection data) ...)
+ :on-close (lambda (connection status reason) ...))
+#+end_src
+
+Endpoint kinds are =(:tcp HOST PORT)=, =(:named-pipe NAME)=,
+=(:emacs-stream PROCESS)=, =(:process COMMAND)=, =(:pty COMMAND)=,
+=(:fed)=, =(:tls HOST PORT)=, and =(:unix PATH)=.  =:emacs-stream= attaches an
+already-connected Emacs process, and =:process= creates a binary process pipe.
+=:pty= uses Ghostel's native PTY.  =:fed= accepts caller-fed bytes, while =:tls=
+and =:unix= use Emacs stream adapters.
+
+Framing is =:raw= for byte delivery, =(:lines :separator SEPARATOR)= for
+newline or caller-chosen-delimiter lines, or
+=(:websocket :path PATH :protocol PROTOCOL :host HOST)= for WebSocket frames.
+Framing defaults to =:raw=; select WebSocket explicitly.  Terminal attachment
+uses native VT parsing on a worker.
+
+Opaque connection tokens route =ghostel-connection-feed TOKEN BYTES-or-nil=,
+=ghostel-connection-send TOKEN DATA &optional METADATA=,
+=ghostel-connection-close TOKEN &optional STATUS REASON=, and
+=ghostel-connection-ack TOKEN MODE &optional TAIL=.  =nil= to feed means EOF.
+WebSocket sends default to binary; pass ='(:opcode 1)= as METADATA for text.
+
+For a WebSocket terminal, =:hello= optionally sends an initial binary message.
+=:on-message= receives startup messages as =(TOKEN BYTES)= until it calls
+=ghostel-connection-ack= with the negotiated marker and any unconsumed bytes.
+Use =:control '(:delimited :terminator END)= to set a custom terminator for the
+negotiated marker.  Set =:no-reply t= in the WebSocket framing if the peer already
+answers terminal queries.  Ghostel parses live terminal bytes on the worker.
+
+Transport reads, framing, and VT parsing run on native workers.  Emacs stream
+filters enqueue bytes, and application callbacks run on the Emacs thread.
+Native readiness notifications replace fixed transport polling; handshake,
+keepalive, operation, and close deadlines are bounded protocol timers.
+
+Rex and its WebSocket protocol are optional; Rexel uses the same generic opener.
+tmux uses an ordinary process pipe or PTY for the tmux client and fed
+terminals for panes.  tmux still owns protocol routing and control policy;
+Ghostel has no tmux-specific endpoint or native tmux profile.
 
 * Building from source
 :properties:
@@ -2332,10 +2410,10 @@ to your config.
 | =M-x ghostel-sync-theme=               | Re-sync the color palette after a theme change.                           |
 | =M-x ghostel-ssh-clear-terminfo-cache= | Clear the outbound-ssh terminfo install cache (force re-probe).           |
 | =M-x ghostel-download-module=          | Download the pre-built native module.                                     |
-| =M-x ghostel-reload-module=            | Reload the native module, preserving compatible native PTY sessions.      |
+| =M-x ghostel-reload-module=            | Reload the native module, preserving compatible native sessions.          |
 | =M-x ghostel-module-compile=           | Compile the native module from source.                                    |
 
-=M-x ghostel-reload-module= migrates supported native PTY sessions in the current Emacs without closing their buffers or restarting their shells. The existing reader thread stays in place and calls the new module's terminal parser. Emacs-owned PTYs, dead or incompatible native generations, and active line-mode input are skipped. Both generations must support the same handoff protocol. If Emacs is running an older dyn-loader without native handoff support, restart it once after installing the updated bundle.
+=M-x ghostel-reload-module= migrates supported native PTY and bridged WebSocket sessions without closing their buffers, restarting their shells, or reconnecting. The existing reader thread stays in place and calls the new module's terminal parser. Emacs-owned PTYs, dead or incompatible native generations, and active line-mode input are skipped. Both generations must support the same handoff protocol. If Emacs is running an older dyn-loader without native handoff support, restart it once after installing the updated bundle.
 
 =C-u M-x ghostel-reload-module= closes live sessions before reloading. After a successful download, =ghostel-download-module= uses the session-preserving reload. If the running module cannot be safely reloaded, the download stays installed and existing sessions keep running.
 
