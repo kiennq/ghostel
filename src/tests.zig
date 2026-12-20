@@ -12,6 +12,8 @@ test {
     _ = @import("input.zig");
     _ = @import("RingQueue.zig");
     _ = @import("version.zig");
+    _ = @import("GenericTransport.zig");
+    _ = @import("GenericFraming.zig");
     if (builtin.os.tag == .windows) {
         _ = @import("ConPtyProcess.zig");
     } else {

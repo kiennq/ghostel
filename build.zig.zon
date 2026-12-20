@@ -1,6 +1,6 @@
 .{
     .name = .ghostel,
-    .version = "0.69.0",
+    .version = "0.70.0",
     .minimum_zig_version = "0.17.0",
     .paths = .{""},
     .fingerprint = 0x5a44bdd1198a0f4b,
@@ -12,6 +12,10 @@
         .ghostty = .{
             .url = "https://release.files.ghostty.org/libghostty-vt/1.0.2/libghostty-vt-1.0.2.tar.gz",
             .hash = "ghostty-1.4.1-dev-5UdBC6tzVAFCKYXjQM8Fnu5pDcW8PHI126veUy4iuVhQ",
+        },
+        .websocket = .{
+            .url = "git+https://github.com/baskingspot/websocket.git#3c09cda7159ffa24e937e8bd9795697a4ded0cb5",
+            .hash = "websocket-0.3.0-UEQdXgIaAgAO8Qz5_-XjxKdc8OcdcqQgQ0gb-WebJl9t",
         },
     },
 }

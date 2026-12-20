@@ -18,7 +18,10 @@ const platform = @import("platform.zig");
 const pty_utils = @import("pty_utils.zig");
 
 const NativeProcess = @import("NativeProcess.zig");
+const NativeEvents = @import("NativeEvents.zig");
 const NativeHandoff = @import("NativeHandoff.zig");
+const TerminalStream = @import("TerminalStream.zig");
+const WebSocketModule = @import("WebSocketModule.zig");
 const loader = @import("dyn_loader_abi");
 const ChildProcess = NativeProcess.ChildProcess;
 const RefCount = @import("RefCount.zig").RefCount;
@@ -43,6 +46,10 @@ stream: gt.Stream(GhostelHandler(*Self)),
 string_buffer: ?[]u8 = null,
 renderer: Renderer,
 process: ?*NativeProcess = null,
+/// The bridged receiver is owned by Emacs; it never owns a child process.
+terminal_stream: ?*TerminalStream = null,
+/// Worker-only callback destination, set while holding the terminal lock.
+stream_effects: ?*TerminalStream = null,
 /// Desired native output-refresh gate; owned by the Emacs thread.
 refresh_enabled: bool = true,
 /// Last window size sent to the PTY.
@@ -89,12 +96,14 @@ pub fn init(
 
 /// Release Emacs ownership without waiting for native event delivery.
 pub fn deinit(self: *Self) void {
+    self.stopTerminalStream();
     self.killNativeProcess();
     self.refcount.release();
 }
 
 pub fn destroy(self: *Self) void {
     std.debug.assert(self.process == null);
+    std.debug.assert(self.terminal_stream == null);
 
     self.renderer.deinit();
     self.stream.deinit();
@@ -114,6 +123,7 @@ pub fn redraw(self: *Self, force_full: bool, force_sync: bool) !bool {
         const pre_size = .{ self.terminal.cols, self.terminal.rows, self.renderer.size };
         if (!try self.renderer.redraw(env, force_full, force_sync)) return false;
         const resized = !std.meta.eql(pre_size, .{ self.terminal.cols, self.terminal.rows, self.renderer.size });
+        const bridged = self.terminal_stream != null or (resized and liveTerminalStream(env));
 
         if (self.process) |proc| {
             const size = self.winSize();
@@ -135,7 +145,7 @@ pub fn redraw(self: *Self, force_full: bool, force_sync: bool) !bool {
                 try env.checkNonLocalExit();
                 if (env.eq(result, env.t())) self.pty_size = size;
             }
-        } else if (resized) {
+        } else if (resized and !bridged) {
             // Emacs-owned PTYs carry no pixel geometry.
             const process = env.symbolValue("ghostel--process");
             if (env.isNotNil(process)) {
@@ -144,7 +154,7 @@ pub fn redraw(self: *Self, force_full: bool, force_sync: bool) !bool {
         }
 
         // Programs with mode 2048 on, such as Neovim, ignore SIGWINCH.
-        break :blk if (resized and self.terminal.modes.get(.in_band_size_reports))
+        break :blk if (resized and !bridged and self.terminal.modes.get(.in_band_size_reports))
             self.reportedSize()
         else
             null;
@@ -219,15 +229,16 @@ pub fn ptyWriteFromTerminal(self: *Self, data: []const u8) void {
     if (self.native_parser_sink) |sink| {
         if (sink.reply) |reply| {
             if (sink.reply_context) |reply_context| {
-                if (data.len > 0) {
-                    _ = reply(reply_context, &data[0], data.len);
-                }
+                if (data.len != 0) _ = reply(reply_context, &data[0], data.len);
             }
         }
         return;
     }
 
+    // The remote terminal already answered queries from its program.
+    if (self.stream_effects != null) return;
     if (emacs.current_env) |env| {
+        if (liveTerminalStream(env)) return;
         const transport_term = nativeTransportTerm(env) catch |err| {
             std.log.err("ghostel: Failed to inspect native transport handle: {any}", .{err});
             return;
@@ -266,6 +277,14 @@ fn nativeTransportTerm(env: emacs.Env) !?emacs.Value {
     const value = env.symbolValue("ghostel--native-transport-term");
     try env.checkNonLocalExit();
     return if (env.isNotNil(value)) value else null;
+}
+
+fn liveTerminalStream(env: emacs.Env) bool {
+    const var_symbol = emacs.sym.@"ghostel--terminal-stream-process";
+    const is_bound = env.f("boundp", .{var_symbol});
+    if (env.nonLocalExitCheck() != .normal or env.isNil(is_bound)) return false;
+    const value = env.symbolValue("ghostel--terminal-stream-process");
+    return env.nonLocalExitCheck() == .normal and env.isNotNil(value);
 }
 
 /// Replace the terminal with the snapshot DATA.  The terminal must have no
@@ -388,11 +407,22 @@ pub fn effect(self: *Self, comptime func: []const u8, args: anytype) void {
         return;
     }
 
+    if (self.stream_effects) |stream| {
+        stream.effect(func, args);
+        return;
+    }
     if (emacs.current_env) |env| {
         _ = env.f(
             "ghostel--defer",
             &(env.makeValues(.{@field(emacs.sym, func)}) ++ env.makeValues(args)),
         );
+    }
+}
+
+fn stopTerminalStream(self: *Self) void {
+    if (self.terminal_stream) |stream| {
+        self.terminal_stream = null;
+        stream.stop();
     }
 }
 
@@ -520,13 +550,18 @@ pub fn unlock(self: *Self) void {
 }
 
 /// Return the child with a reference owned by the caller.
-pub fn spawnNativeProcess(
+pub fn openNativePty(
     self: *Self,
     command: [][:0]const u8,
     env: *const std.process.Environ.Map,
     cwd: [:0]const u8,
     event_fd: ChannelFd,
 ) !*ChildProcess {
+    var event_writer = try NativeProcess.EventWriter.init(event_fd);
+    errdefer event_writer.close();
+
+    if (self.process != null or self.terminal_stream != null)
+        return error.TerminalAlreadyConnected;
     if (command.len == 0) return error.InvalidCommand;
 
     const initial_size = blk: {
@@ -540,6 +575,9 @@ pub fn spawnNativeProcess(
 
     const process = try self.alloc.create(NativeProcess);
     errdefer self.alloc.destroy(process);
+    // NativeProcess.init constructs and owns the process-side EventWriter.
+    // Transfer the FD by preventing this preflight guard from closing it.
+    event_writer.fd = -1;
     const child = try process.init(
         self.alloc,
         self.io,
@@ -551,6 +589,17 @@ pub fn spawnNativeProcess(
     self.process = process;
     self.pty_size = initial_size;
     return child;
+}
+
+/// Compatibility wrapper for the original native PTY spawning API.
+pub fn spawnNativeProcess(
+    self: *Self,
+    command: [][:0]const u8,
+    env: *const std.process.Environ.Map,
+    cwd: [:0]const u8,
+    event_fd: ChannelFd,
+) !*ChildProcess {
+    return self.openNativePty(command, env, cwd, event_fd);
 }
 
 pub fn setRefreshEnabled(self: *Self, enabled: bool) void {
@@ -689,11 +738,128 @@ fn getHandoffTerm(env: emacs.Env, value: emacs.Value) !*Self {
     return error.InvalidTerminalHandle;
 }
 
+fn getTerminalStream(
+    env: emacs.Env,
+    value: emacs.Value,
+) !?*TerminalStream {
+    return env.getUserPtrWithFinalizer(
+        TerminalStream,
+        value,
+        TerminalStream.finalize,
+    );
+}
+
+fn isConsp(env: emacs.Env, value: emacs.Value) !bool {
+    const result = env.funcall(env.intern("consp"), &[_]emacs.Value{value});
+    try env.checkNonLocalExit();
+    return env.isNotNil(result);
+}
+
+fn makeReplyId(env: emacs.Env, reply_id: u64) !emacs.Value {
+    const id = std.math.cast(i64, reply_id) orelse
+        return error.InvalidReplyId;
+    return env.makeInteger(id);
+}
+
+fn controlConfigFromValue(
+    env: emacs.Env,
+    value: emacs.Value,
+) !TerminalStream.ControlConfig {
+    if (env.isNil(value)) return .none;
+
+    if (!try isConsp(env, value)) return error.InvalidControlConfig;
+    const kind = env.f("car", .{value});
+    try env.checkNonLocalExit();
+    if (env.isNil(kind)) return .none;
+
+    const delimited = env.intern(":delimited");
+    const control = env.intern(":control");
+    const start_kind = env.intern(":start");
+    if (!env.eq(kind, delimited) and
+        !env.eq(kind, control) and
+        !env.eq(kind, start_kind))
+    {
+        return error.InvalidControlConfig;
+    }
+
+    const options = if (env.eq(kind, start_kind))
+        value
+    else
+        env.f("cdr", .{value});
+    try env.checkNonLocalExit();
+
+    const start_value = env.f("plist-get", .{
+        options,
+        env.intern(":start"),
+    });
+    try env.checkNonLocalExit();
+    const terminator_value = env.f("plist-get", .{
+        options,
+        env.intern(":terminator"),
+    });
+    try env.checkNonLocalExit();
+
+    if (env.isNil(start_value) or env.isNil(terminator_value))
+        return error.InvalidControlConfig;
+
+    var start_buf: [2049]u8 = undefined;
+    var terminator_buf: [2049]u8 = undefined;
+    const start = try env.extractString(start_value, &start_buf);
+    try env.checkNonLocalExit();
+    const terminator = try env.extractString(terminator_value, &terminator_buf);
+    try env.checkNonLocalExit();
+    if (start.len == 0) return error.EmptyControlDelimiter;
+    if (terminator.len == 0) return error.EmptyControlTerminator;
+
+    var max_length: usize = 64 * 1024;
+    const max_value = env.f("plist-get", .{
+        options,
+        env.intern(":max-length"),
+    });
+    try env.checkNonLocalExit();
+    if (env.isNil(max_value)) {
+        const legacy = env.f("plist-get", .{
+            options,
+            env.intern(":max-control-length"),
+        });
+        try env.checkNonLocalExit();
+        if (env.isNotNil(legacy)) {
+            const parsed = env.cast(i64, legacy);
+            try env.checkNonLocalExit();
+            if (parsed <= 0) return error.InvalidControlLengthLimit;
+            max_length = std.math.cast(usize, parsed) orelse
+                return error.InvalidControlLengthLimit;
+        }
+    } else {
+        const parsed = env.cast(i64, max_value);
+        try env.checkNonLocalExit();
+        if (parsed <= 0) return error.InvalidControlLengthLimit;
+        max_length = std.math.cast(usize, parsed) orelse
+            return error.InvalidControlLengthLimit;
+    }
+
+    const start_owned = try module_alloc.dupe(u8, start);
+    errdefer module_alloc.free(start_owned);
+    const terminator_owned = try module_alloc.dupe(u8, terminator);
+    errdefer module_alloc.free(terminator_owned);
+
+    return .{ .delimited = .{
+        .start = start_owned,
+        .terminator = terminator_owned,
+        .max_length = max_length,
+    } };
+}
+
 fn childFinalize(ptr: ?*anyopaque) callconv(.c) void {
     if (ptr) |p| {
         const child: *ChildProcess = @ptrCast(@alignCast(p));
         child.refcount.release();
     }
+}
+
+fn eventsFinalize(raw: ?*anyopaque) callconv(.c) void {
+    const events: *NativeEvents = @ptrCast(@alignCast(raw orelse return));
+    events.refcount.release();
 }
 
 fn getProcessEnvironment(alloc: Allocator, env: emacs.Env) !std.process.Environ.Map {
@@ -702,9 +868,12 @@ fn getProcessEnvironment(alloc: Allocator, env: emacs.Env) !std.process.Environ.
 
     var display_explicit = false;
     var penv = env.f("reverse", .{env.symbolValue("process-environment")});
-    while (!env.isNil(penv)) : (penv = env.f("cdr", .{penv})) {
+    try env.checkNonLocalExit();
+    while (!env.isNil(penv)) {
         const item = env.f("car", .{penv});
+        try env.checkNonLocalExit();
         const str = try platform.extractProcessStringAlloc(alloc, env, item);
+        try env.checkNonLocalExit();
         defer alloc.free(str);
         const key, const value = if (std.mem.indexOfScalar(u8, str, '=')) |pos|
             .{ str[0..pos], str[(pos + 1)..str.len] }
@@ -716,18 +885,92 @@ fn getProcessEnvironment(alloc: Allocator, env: emacs.Env) !std.process.Environ.
         } else {
             _ = env_map.swapRemove(key);
         }
+        penv = env.f("cdr", .{penv});
+        try env.checkNonLocalExit();
     }
+    try env.checkNonLocalExit();
 
-    if (!display_explicit and env.isNotNil(env.f("display-graphic-p", .{}))) {
-        const display = env.f("getenv", .{env.makeString("DISPLAY")});
-        if (env.isNotNil(display)) {
-            const value = try platform.extractProcessStringAlloc(alloc, env, display);
-            defer alloc.free(value);
-            try env_map.put("DISPLAY", value);
+    if (!display_explicit) {
+        const graphic = env.f("display-graphic-p", .{});
+        try env.checkNonLocalExit();
+        if (env.isNotNil(graphic)) {
+            const display = env.f("getenv", .{env.makeString("DISPLAY")});
+            try env.checkNonLocalExit();
+            if (env.isNotNil(display)) {
+                const value = try platform.extractProcessStringAlloc(alloc, env, display);
+                try env.checkNonLocalExit();
+                defer alloc.free(value);
+                try env_map.put("DISPLAY", value);
+            }
         }
     }
 
     return env_map;
+}
+
+fn spawnNativePtyHandle(
+    env: emacs.Env,
+    term: *Self,
+    command_value: emacs.Value,
+    pipe_value: emacs.Value,
+) !*ChildProcess {
+    if (term.process != null or term.terminal_stream != null)
+        return error.TerminalAlreadyConnected;
+
+    var event_writer = try NativeProcess.EventWriter.init(-1);
+    errdefer event_writer.close();
+
+    var cmd_list = command_value;
+    var cmd: std.ArrayList([:0]const u8) = .empty;
+    defer {
+        for (cmd.items) |item| module_alloc.free(item);
+        cmd.deinit(module_alloc);
+    }
+    while (env.isNotNil(cmd_list)) {
+        const arg = env.f("car", .{cmd_list});
+        try env.checkNonLocalExit();
+        const arg_string = try platform.extractProcessStringAlloc(
+            module_alloc,
+            env,
+            arg,
+        );
+        try env.checkNonLocalExit();
+        cmd.append(module_alloc, arg_string) catch |err| {
+            module_alloc.free(arg_string);
+            return err;
+        };
+        cmd_list = env.f("cdr", .{cmd_list});
+        try env.checkNonLocalExit();
+    }
+    try env.checkNonLocalExit();
+    if (cmd.items.len == 0) return error.InvalidCommand;
+
+    var process_env = try getProcessEnvironment(module_alloc, env);
+    defer process_env.deinit();
+    try env.checkNonLocalExit();
+    const expanded_cwd = env.f("expand-file-name", .{env.symbolValue("default-directory")});
+    try env.checkNonLocalExit();
+    const cwd = try platform.extractProcessStringAlloc(
+        module_alloc,
+        env,
+        expanded_cwd,
+    );
+    try env.checkNonLocalExit();
+    defer module_alloc.free(cwd);
+
+    const event_fd = env.openChannel(pipe_value);
+    try env.checkNonLocalExit();
+    if (event_fd < 0) return error.OpenChannelFailed;
+    event_writer.fd = @intCast(event_fd);
+
+    const fd = event_writer.fd;
+    event_writer.fd = -1;
+    return term.openNativePty(
+        cmd.items,
+        &process_env,
+        cwd,
+        fd,
+    );
 }
 
 fn validateHandoffStream(stream: anytype) !void {
@@ -893,6 +1136,508 @@ pub const emacs_functions = [_]emacs.FunctionEntry{
         },
     },
     .{
+        .name = "ghostel--native-event-source",
+        .arity = .{ 1, 1 },
+        .doc =
+        \\Return the event source for TERM's current native producer.
+        \\
+        \\(ghostel--native-event-source TERM)
+        ,
+        .impl = struct {
+            pub fn call(env: emacs.Env, _: isize, args: [*c]emacs.Value) !emacs.Value {
+                const term = try getHandoffTerm(env, args[0]);
+                const events = if (term.terminal_stream) |stream|
+                    stream.events
+                else if (term.process) |process|
+                    process.events
+                else
+                    return error.NativeEventSourceClosed;
+                events.refcount.retain();
+                errdefer events.refcount.release();
+                return try env.makeUserPtr(eventsFinalize, events);
+            }
+        },
+    },
+    .{
+        .name = "ghostel--terminal-stream-native-event-source",
+        .arity = .{ 1, 1 },
+        .doc =
+        \\Return the NativeEvents queue for STREAM.
+        ,
+        .impl = struct {
+            pub fn call(env: emacs.Env, _: isize, args: [*c]emacs.Value) !emacs.Value {
+                const stream = (try getTerminalStream(env, args[0])) orelse
+                    return error.InvalidTerminalStreamHandle;
+                const events = stream.events;
+                events.refcount.retain();
+                errdefer events.refcount.release();
+                return try env.makeUserPtr(eventsFinalize, events);
+            }
+        },
+    },
+    .{
+        .name = "ghostel--drain-native-events",
+        .arity = .{ 3, 3 },
+        .doc =
+        \\Dispatch pending native terminal events in order.
+        \\CALLBACK receives completed batches and the terminal's final event.
+        \\PIPE-ENDED is non-nil when the wake pipe has closed.
+        \\
+        \\(ghostel--drain-native-events SOURCE CALLBACK PIPE-ENDED)
+        ,
+        .impl = struct {
+            pub fn call(env: emacs.Env, _: isize, args: [*c]emacs.Value) !emacs.Value {
+                const events = (try env.getUserPtrWithFinalizer(NativeEvents, args[0], eventsFinalize)) orelse
+                    return error.InvalidNativeEventSource;
+                try events.drain(env, args[1], env.isNotNil(args[2]));
+                return env.nil();
+            }
+        },
+    },
+    .{
+        .name = "ghostel--open-terminal",
+        .arity = .{ 7, 7 },
+        .doc =
+        \\Open an endpoint-generic terminal stream for TERM.
+        \\ENDPOINT is (:tcp HOST PORT), (:named-pipe NAME), or (:emacs-stream PROCESS).
+        \\Return a generation-owned stream handle.
+        ,
+        .impl = struct {
+            pub fn call(env: emacs.Env, _: isize, args: [*c]emacs.Value) !emacs.Value {
+                const term = try getHandoffTerm(env, args[0]);
+                if (term.process != null or term.terminal_stream != null) return error.TerminalAlreadyConnected;
+
+                var path_buf: [2049]u8 = undefined;
+                var proto_buf: [129]u8 = undefined;
+                var hello_buf: [1025]u8 = undefined;
+                const parsed = try WebSocketModule.endpointFromValue(env, args[2], args[3]);
+                defer {
+                    module_alloc.free(parsed.host);
+                    switch (parsed.endpoint) {
+                        .tcp => |tcp| module_alloc.free(tcp.host),
+                        .named_pipe => |name| module_alloc.free(name),
+                        .fed => {},
+                    }
+                }
+
+                const path = try env.extractString(args[4], &path_buf);
+                const protocol = try env.extractString(args[5], &proto_buf);
+                const hello = try env.extractString(args[6], &hello_buf);
+
+                var writer = try NativeProcess.EventWriter.init(-1);
+                writer.fd = @intCast(env.openChannel(args[1]));
+                if (writer.fd < 0) return error.OpenChannelFailed;
+                errdefer writer.close();
+
+                const stream = try TerminalStream.start(
+                    term,
+                    writer,
+                    parsed.endpoint,
+                    parsed.host,
+                    path,
+                    protocol,
+                    hello,
+                );
+                errdefer {
+                    term.terminal_stream = null;
+                    stream.stop();
+                }
+                stream.refcount.retain();
+                errdefer stream.refcount.release();
+                term.terminal_stream = stream;
+                return try env.makeUserPtr(TerminalStream.finalize, stream);
+            }
+        },
+    },
+    .{
+        .name = "ghostel--connection-open-terminal",
+        .arity = .{ 5, 5 },
+        .doc =
+        \\Open a generic native terminal stream for TERM.
+        \\
+        \\PIPE is the native event wake pipe.  ENDPOINT is a native endpoint.
+        \\FRAMING is :raw, (:lines ...), or (:websocket ...).  CONTROL is nil
+        \\or a delimited control plist.  The returned stream handle is directly
+        \\owned and does not route through NativeProcess.
+        \\
+        \\(ghostel--connection-open-terminal TERM PIPE ENDPOINT FRAMING CONTROL)
+        ,
+        .impl = struct {
+            pub fn call(env: emacs.Env, _: isize, args: [*c]emacs.Value) !emacs.Value {
+                const term = try getHandoffTerm(env, args[0]);
+                if (term.process != null or term.terminal_stream != null)
+                    return error.TerminalAlreadyConnected;
+
+                const framing = try WebSocketModule.framingFromValue(env, args[3]);
+                defer switch (framing) {
+                    .lines => |lines| module_alloc.free(lines.separator),
+                    .raw, .websocket => {},
+                };
+                var host_value = env.nil();
+                var path: []const u8 = "/";
+                var protocol: []const u8 = "";
+                var path_buf: [2049]u8 = undefined;
+                var protocol_buf: [129]u8 = undefined;
+                if (framing == .websocket and try isConsp(env, args[3])) {
+                    const options = env.f("cdr", .{args[3]});
+                    try env.checkNonLocalExit();
+                    host_value = env.f("plist-get", .{ options, env.intern(":host") });
+                    try env.checkNonLocalExit();
+                    const path_value = env.f("plist-get", .{ options, env.intern(":path") });
+                    try env.checkNonLocalExit();
+                    if (env.isNotNil(path_value)) path = try env.extractString(path_value, &path_buf);
+                    const protocol_value = env.f("plist-get", .{ options, env.intern(":protocol") });
+                    try env.checkNonLocalExit();
+                    if (env.isNotNil(protocol_value)) protocol = try env.extractString(protocol_value, &protocol_buf);
+                }
+
+                const parsed = try WebSocketModule.endpointFromValue(env, args[2], host_value);
+                defer {
+                    module_alloc.free(parsed.host);
+                    switch (parsed.endpoint) {
+                        .tcp => |tcp| module_alloc.free(tcp.host),
+                        .named_pipe => |name| module_alloc.free(name),
+                        .fed => {},
+                    }
+                }
+
+                const control = try controlConfigFromValue(env, args[4]);
+                defer switch (control) {
+                    .none => {},
+                    .delimited => |delimited| {
+                        module_alloc.free(delimited.start);
+                        module_alloc.free(delimited.terminator);
+                    },
+                };
+                const config = TerminalStream.GenericConfig{
+                    .framing = framing,
+                    .control = control,
+                };
+
+                var writer = try NativeProcess.EventWriter.init(-1);
+                errdefer writer.close();
+                const fd = env.openChannel(args[1]);
+                try env.checkNonLocalExit();
+                if (fd < 0) return error.OpenChannelFailed;
+                writer.fd = @intCast(fd);
+
+                const stream = try TerminalStream.startGenericProfile(
+                    term,
+                    writer,
+                    parsed.endpoint,
+                    parsed.host,
+                    path,
+                    protocol,
+                    config,
+                );
+                errdefer {
+                    term.terminal_stream = null;
+                    stream.stop();
+                }
+                stream.refcount.retain();
+                errdefer stream.refcount.release();
+                term.terminal_stream = stream;
+                return try env.makeUserPtr(TerminalStream.finalize, stream);
+            }
+        },
+    },
+    .{
+        .name = "ghostel--connection-terminal-feed",
+        .arity = .{ 4, 5 },
+        .doc =
+        \\Feed generic terminal bytes, ready, or EOF.
+        \\
+        \\T means ready, nil means EOF, and unibyte DATA means a feed.
+        \\NO-REPLY and REPLY-ID control typed terminal replies.
+        \\
+        \\LOCAL sends DATA directly to the VT parser, bypassing wire framing.
+        \\
+        \\(ghostel--connection-terminal-feed HANDLE DATA NO-REPLY REPLY-ID &optional LOCAL)
+        ,
+        .impl = struct {
+            pub fn call(env: emacs.Env, nargs: isize, args: [*c]emacs.Value) !emacs.Value {
+                const stream = (try getTerminalStream(env, args[0])) orelse
+                    return error.InvalidTerminalStreamHandle;
+
+                if (env.eq(args[1], env.t())) {
+                    stream.feedReady();
+                    return env.t();
+                }
+                if (env.isNil(args[1])) {
+                    stream.feedEOF("EOF");
+                    return env.t();
+                }
+
+                var bytes: ?[]u8 = null;
+                defer if (bytes) |data| module_alloc.free(data);
+                const data = try env.extractStringAlloc(module_alloc, args[1], &bytes);
+                try env.checkNonLocalExit();
+                const no_reply = env.isNotNil(args[2]);
+                if (nargs > 4 and env.isNotNil(args[4]))
+                    return env.makeValue(stream.enqueueOutput(data, no_reply));
+                const reply_id_raw = env.cast(i64, args[3]);
+                try env.checkNonLocalExit();
+                if (reply_id_raw < 0) return error.InvalidReplyId;
+                const reply_id = std.math.cast(u64, reply_id_raw) orelse
+                    return error.InvalidReplyId;
+                return env.makeValue(stream.enqueueFeed(data, no_reply, reply_id));
+            }
+        },
+    },
+    .{
+        .name = "ghostel--connection-native-send-terminal",
+        .arity = .{ 2, 2 },
+        .doc = "Queue unibyte DATA for the transport of generic terminal HANDLE.",
+        .impl = struct {
+            pub fn call(env: emacs.Env, _: isize, args: [*c]emacs.Value) !emacs.Value {
+                const stream = (try getTerminalStream(env, args[0])) orelse
+                    return error.InvalidTerminalStreamHandle;
+                var bytes: ?[]u8 = null;
+                defer if (bytes) |data| module_alloc.free(data);
+                const data = try env.extractStringAlloc(module_alloc, args[1], &bytes);
+                try env.checkNonLocalExit();
+                return env.makeValue(stream.enqueueSend(data, 0));
+            }
+        },
+    },
+    .{
+        .name = "ghostel--connection-terminal-resize",
+        .arity = .{ 5, 5 },
+        .doc =
+        \\Queue a generic terminal resize barrier.
+        \\
+        \\(ghostel--connection-terminal-resize HANDLE COLS ROWS X Y)
+        ,
+        .impl = struct {
+            pub fn call(env: emacs.Env, _: isize, args: [*c]emacs.Value) !emacs.Value {
+                const stream = (try getTerminalStream(env, args[0])) orelse
+                    return error.InvalidTerminalStreamHandle;
+                const cols_raw = env.cast(i64, args[1]);
+                try env.checkNonLocalExit();
+                const rows_raw = env.cast(i64, args[2]);
+                try env.checkNonLocalExit();
+                const x_raw = env.cast(i64, args[3]);
+                try env.checkNonLocalExit();
+                const y_raw = env.cast(i64, args[4]);
+                try env.checkNonLocalExit();
+                const cols = std.math.cast(u16, cols_raw) orelse
+                    return error.OutOfRange;
+                const rows = std.math.cast(u16, rows_raw) orelse
+                    return error.OutOfRange;
+                const xpixel = std.math.cast(u16, x_raw) orelse
+                    return error.OutOfRange;
+                const ypixel = std.math.cast(u16, y_raw) orelse
+                    return error.OutOfRange;
+                if (cols == 0 or rows == 0) return error.InvalidSize;
+                const id = stream.queueResize(cols, rows, xpixel, ypixel);
+                return if (id != 0) try makeReplyId(env, id) else env.nil();
+            }
+        },
+    },
+    .{
+        .name = "ghostel--connection-terminal-snapshot",
+        .arity = .{ 2, 2 },
+        .doc =
+        \\Restore DATA as a terminal snapshot, or queue a snapshot barrier with t.
+        \\
+        \\Nil is a no-op used after the Lisp renderer has committed a snapshot
+        \\barrier.  t queues a snapshot barrier and returns its id.
+        \\
+        \\(ghostel--connection-terminal-snapshot HANDLE DATA)
+        ,
+        .impl = struct {
+            pub fn call(env: emacs.Env, _: isize, args: [*c]emacs.Value) !emacs.Value {
+                const stream = (try getTerminalStream(env, args[0])) orelse
+                    return error.InvalidTerminalStreamHandle;
+                if (env.isNil(args[1])) return env.t();
+                if (env.eq(args[1], env.t())) {
+                    const id = stream.queueSnapshot();
+                    return if (id != 0) try makeReplyId(env, id) else env.nil();
+                }
+
+                var data: ?[]u8 = null;
+                defer if (data) |bytes| module_alloc.free(bytes);
+                const raw = try env.extractStringAlloc(module_alloc, args[1], &data);
+                try env.checkNonLocalExit();
+                try stream.owner.restoreSnapshot(env, raw);
+                return env.t();
+            }
+        },
+    },
+    .{
+        .name = "ghostel--connection-terminal-fence",
+        .arity = .{ 2, 2 },
+        .doc =
+        \\Queue or accept a generic terminal fence barrier.
+        \\
+        \\(ghostel--connection-terminal-fence HANDLE ID)
+        ,
+        .impl = struct {
+            pub fn call(env: emacs.Env, _: isize, args: [*c]emacs.Value) !emacs.Value {
+                const stream = (try getTerminalStream(env, args[0])) orelse
+                    return error.InvalidTerminalStreamHandle;
+                const raw_id = env.cast(i64, args[1]);
+                try env.checkNonLocalExit();
+                if (raw_id < 0) return error.InvalidReplyId;
+                const reply_id = std.math.cast(u64, raw_id) orelse
+                    return error.InvalidReplyId;
+                const id = if (reply_id == 0)
+                    stream.queueFence()
+                else if (stream.enqueueFence(reply_id))
+                    reply_id
+                else
+                    0;
+                return if (id != 0) try makeReplyId(env, id) else env.nil();
+            }
+        },
+    },
+    .{
+        .name = "ghostel--connection-terminal-close",
+        .arity = .{ 3, 3 },
+        .doc =
+        \\Queue a generic terminal close barrier with ID and REASON.
+        \\
+        \\(ghostel--connection-terminal-close HANDLE ID REASON)
+        ,
+        .impl = struct {
+            pub fn call(env: emacs.Env, _: isize, args: [*c]emacs.Value) !emacs.Value {
+                const stream = (try getTerminalStream(env, args[0])) orelse
+                    return error.InvalidTerminalStreamHandle;
+                const raw_id = env.cast(i64, args[1]);
+                try env.checkNonLocalExit();
+                if (raw_id < 0) return error.InvalidReplyId;
+                const reply_id = std.math.cast(u64, raw_id) orelse
+                    return error.InvalidReplyId;
+
+                var reason: []const u8 = "";
+                var reason_buf: [513]u8 = undefined;
+                if (env.isNotNil(args[2])) {
+                    reason = try env.extractString(args[2], &reason_buf);
+                    try env.checkNonLocalExit();
+                }
+                const id = if (reply_id == 0)
+                    stream.queueClose(reason)
+                else if (stream.enqueueClose(reason, reply_id))
+                    reply_id
+                else
+                    0;
+                return if (id != 0) try makeReplyId(env, id) else env.nil();
+            }
+        },
+    },
+    .{
+        .name = "ghostel--connection-terminal-ack",
+        .arity = .{ 3, 4 },
+        .doc =
+        \\Acknowledge a generic terminal fence/barrier or redraw.
+        \\
+        \\MODE t acknowledges a redraw with ID zero.  Other modes acknowledge
+        \\the barrier ID.  TAIL is optional and currently ignored for generic
+        \\terminal barriers.
+        \\
+        \\(ghostel--connection-terminal-ack HANDLE ID MODE &optional TAIL)
+        ,
+        .impl = struct {
+            pub fn call(env: emacs.Env, _: isize, args: [*c]emacs.Value) !emacs.Value {
+                const stream = (try getTerminalStream(env, args[0])) orelse
+                    return error.InvalidTerminalStreamHandle;
+                const raw_id = env.cast(i64, args[1]);
+                try env.checkNonLocalExit();
+                if (raw_id < 0) return error.InvalidReplyId;
+                const reply_id = std.math.cast(u64, raw_id) orelse
+                    return error.InvalidReplyId;
+
+                var acknowledged = false;
+                if (env.eq(args[2], env.t())) {
+                    if (reply_id == 0) {
+                        stream.acknowledgeRefresh();
+                        acknowledged = true;
+                    } else {
+                        acknowledged = stream.acknowledgeBarrierId(reply_id);
+                    }
+                } else if (reply_id != 0) {
+                    acknowledged = stream.acknowledgeBarrierId(reply_id);
+                }
+                return env.makeValue(acknowledged);
+            }
+        },
+    },
+    .{
+        .name = "ghostel--terminal-stream-handle-close",
+        .arity = .{ 1, 1 },
+        .doc = "Explicitly close a terminal stream handle without callback.",
+        .impl = struct {
+            pub fn call(env: emacs.Env, _: isize, args: [*c]emacs.Value) !emacs.Value {
+                const stream = (try getTerminalStream(env, args[0])) orelse
+                    return error.InvalidTerminalStreamHandle;
+                if (stream.owner.terminal_stream == stream)
+                    stream.owner.terminal_stream = null;
+                stream.stop();
+                return env.nil();
+            }
+        },
+    },
+    .{
+        .name = "ghostel--terminal-stream-handle-feed",
+        .arity = .{ 2, 3 },
+        .doc = "Internal feed for an Emacs-stream terminal handle.",
+        .impl = struct {
+            pub fn call(env: emacs.Env, nargs: isize, args: [*c]emacs.Value) !emacs.Value {
+                const stream = (try getTerminalStream(env, args[0])) orelse
+                    return error.InvalidTerminalStreamHandle;
+                if (!stream.isFed()) return error.TerminalStreamNotFed;
+                if (env.eq(args[1], env.t())) {
+                    stream.feedReady();
+                    return env.t();
+                }
+                if (env.isNil(args[1])) {
+                    var reason_buf: [1025]u8 = undefined;
+                    const reason = if (nargs > 2 and env.isNotNil(args[2]))
+                        try env.extractString(args[2], &reason_buf)
+                    else
+                        "";
+                    stream.feedEOF(reason);
+                    return env.nil();
+                }
+                var buf: ?[]u8 = null;
+                defer if (buf) |bytes| module_alloc.free(bytes);
+                const bytes = try env.extractStringAlloc(module_alloc, args[1], &buf);
+                try env.checkNonLocalExit();
+                return env.makeValue(stream.feed(bytes));
+            }
+        },
+    },
+    .{
+        .name = "ghostel--terminal-stream-handle-ack",
+        .arity = .{ 2, 3 },
+        .doc = "Acknowledge a terminal stream handle from an explicit callback.",
+        .impl = struct {
+            pub fn call(env: emacs.Env, nargs: isize, args: [*c]emacs.Value) !emacs.Value {
+                const stream = (try getTerminalStream(env, args[0])) orelse
+                    return error.InvalidTerminalStreamHandle;
+                if (env.eq(args[1], env.t())) {
+                    stream.acknowledgeRefresh();
+                } else {
+                    var marker_buf: [129]u8 = undefined;
+                    const marker = if (env.isNil(args[1]))
+                        ""
+                    else
+                        try env.extractString(args[1], &marker_buf);
+                    if (nargs > 2 and env.isNotNil(args[2])) {
+                        var tail: ?[]u8 = null;
+                        defer if (tail) |bytes| module_alloc.free(bytes);
+                        const tail_bytes = try env.extractStringAlloc(module_alloc, args[2], &tail);
+                        try env.checkNonLocalExit();
+                        try stream.acknowledgeTail(marker, tail_bytes);
+                    } else {
+                        try stream.acknowledge(marker);
+                    }
+                }
+                return env.nil();
+            }
+        },
+    },
+    .{
         .name = "ghostel--handoff-version",
         .arity = .{ 1, 1 },
         .doc =
@@ -912,6 +1657,10 @@ pub const emacs_functions = [_]emacs.FunctionEntry{
                 if (env.raw.get_user_finalizer == null) return env.nil();
                 if (env.isNil(args[0])) return env.makeInteger(HandoffProtocolVersion);
 
+                if (try getTerminalStream(env, args[0])) |stream| {
+                    _ = stream;
+                    return env.makeInteger(HandoffProtocolVersion);
+                }
                 const term = try env.getUserPtrWithFinalizer(
                     Self,
                     args[0],
@@ -933,16 +1682,39 @@ pub const emacs_functions = [_]emacs.FunctionEntry{
         .impl = struct {
             pub fn call(env: emacs.Env, _: isize, args: [*c]emacs.Value) !emacs.Value {
                 if (!NativeHandoff.isAvailable()) return env.nil();
+                if (try getTerminalStream(env, args[0])) |stream| {
+                    stream.beginHandoff() catch |err| switch (err) {
+                        error.TerminalBusy,
+                        error.StreamStopped,
+                        error.HandoffUnavailable,
+                        error.HandoffInFlight,
+                        error.NativeHandoffTargetUnavailable,
+                        => return env.nil(),
+                    };
+                    return env.t();
+                }
                 const term = try getHandoffTerm(env, args[0]);
-                const process = term.process orelse return env.nil();
-                process.beginHandoff() catch |err| switch (err) {
-                    error.TerminalBusy,
-                    error.ProcessExited,
-                    error.HandoffUnavailable,
-                    error.HandoffInFlight,
-                    error.NativeHandoffTargetUnavailable,
-                    => return env.nil(),
-                };
+                if (term.process) |process| {
+                    process.beginHandoff() catch |err| switch (err) {
+                        error.TerminalBusy,
+                        error.ProcessExited,
+                        error.HandoffUnavailable,
+                        error.HandoffInFlight,
+                        error.NativeHandoffTargetUnavailable,
+                        => return env.nil(),
+                    };
+                } else if (term.terminal_stream) |stream| {
+                    stream.beginHandoff() catch |err| switch (err) {
+                        error.TerminalBusy,
+                        error.StreamStopped,
+                        error.HandoffUnavailable,
+                        error.HandoffInFlight,
+                        error.NativeHandoffTargetUnavailable,
+                        => return env.nil(),
+                    };
+                } else {
+                    return env.nil();
+                }
                 return env.t();
             }
         },
@@ -969,14 +1741,21 @@ pub const emacs_functions = [_]emacs.FunctionEntry{
                 const capture = env.isNotNil(args[1]);
                 const process = term.process;
                 if (capture) {
-                    const proc = process orelse return error.NativeProcessRequired;
-                    if (proc.owner != term or !proc.attached.load(.acquire) or !proc.isRunning()) {
-                        return error.ProcessExited;
+                    if (process) |proc| {
+                        if (proc.owner != term or !proc.attached.load(.acquire) or !proc.isRunning()) {
+                            return error.ProcessExited;
+                        }
+                        if (!proc.handoffPrepared()) return env.nil();
+                        try validateHandoffStream(&proc.stream);
+                    } else if (term.terminal_stream) |stream| {
+                        if (!stream.handoffPrepared()) return env.nil();
+                        try validateHandoffStream(&term.stream);
+                    } else {
+                        return error.NativeTransportRequired;
                     }
-                    if (!proc.handoffPrepared()) return env.nil();
-                    try validateHandoffStream(&proc.stream);
                 } else {
                     if (process != null) return error.TerminalHasProcess;
+                    if (term.terminal_stream != null) return error.TerminalHasStream;
                     try validateHandoffStream(&term.stream);
                 }
                 if (term.renderer.pending_resize != null) return error.ResizePending;
@@ -1025,6 +1804,7 @@ pub const emacs_functions = [_]emacs.FunctionEntry{
                 if (!NativeHandoff.isAvailable()) return env.nil();
                 const term = try getHandoffTerm(env, args[0]);
                 if (term.process != null) return env.nil();
+                if (term.terminal_stream != null) return env.nil();
                 try term.lock();
                 defer term.unlock();
                 var target = term.nativeParserTarget();
@@ -1044,14 +1824,26 @@ pub const emacs_functions = [_]emacs.FunctionEntry{
         .impl = struct {
             pub fn call(env: emacs.Env, _: isize, args: [*c]emacs.Value) !emacs.Value {
                 if (!NativeHandoff.isAvailable()) return env.nil();
+                if (try getTerminalStream(env, args[0])) |stream| {
+                    var target: loader.NativeTarget = undefined;
+                    if (!NativeHandoff.unbox(env.raw, args[1], &target)) return env.nil();
+                    if (target.context == @as(*anyopaque, @ptrCast(stream.owner))) return env.nil();
+                    return env.makeValue(stream.commitHandoff(&target) == .committed);
+                }
                 const term = try getHandoffTerm(env, args[0]);
-                const process = term.process orelse return env.nil();
+                if (term.process == null and term.terminal_stream == null) return env.nil();
 
                 var target: loader.NativeTarget = undefined;
                 if (!NativeHandoff.unbox(env.raw, args[1], &target)) return env.nil();
                 if (target.context == @as(*anyopaque, @ptrCast(term))) return env.nil();
 
-                return env.makeValue(process.commitHandoff(&target) == .committed);
+                if (term.process) |process| {
+                    return env.makeValue(process.commitHandoff(&target) == .committed);
+                }
+                if (term.terminal_stream) |stream| {
+                    return env.makeValue(stream.commitHandoff(&target) == .committed);
+                }
+                return env.nil();
             }
         },
     },
@@ -1065,9 +1857,17 @@ pub const emacs_functions = [_]emacs.FunctionEntry{
         ,
         .impl = struct {
             pub fn call(env: emacs.Env, _: isize, args: [*c]emacs.Value) !emacs.Value {
+                if (try getTerminalStream(env, args[0])) |stream| {
+                    return env.makeValue(stream.cancelHandoff());
+                }
                 const term = try getHandoffTerm(env, args[0]);
-                const process = term.process orelse return env.nil();
-                return env.makeValue(process.cancelHandoff());
+                if (term.process) |process| {
+                    return env.makeValue(process.cancelHandoff());
+                }
+                if (term.terminal_stream) |stream| {
+                    return env.makeValue(stream.cancelHandoff());
+                }
+                return env.nil();
             }
         },
     },
@@ -1571,49 +2371,47 @@ pub const emacs_functions = [_]emacs.FunctionEntry{
         .doc =
         \\Spawn COMMAND on a PTY for TERM and return a retained child handle.
         \\
-        \\COMMAND is a list of argv strings.  PIPE receives Lisp event forms
-        \\followed by a PID-tagged exit marker, then closes.
+        \\COMMAND is a list of argv strings.  PIPE wakes the native event
+        \\drain, then closes after the child exits.
         \\Use `ghostel--native-child-pid' to retrieve its PID.
         \\
         \\(ghostel--spawn-native-process TERM COMMAND PIPE)
         ,
         .impl = struct {
             pub fn call(env: emacs.Env, _: isize, args: [*c]emacs.Value) !emacs.Value {
-                const term = env.getUserPtr(Self, args[0]) orelse return error.InvalidTerminalHandle;
-                var cmd_list = args[1];
-                const pipe_val = args[2];
-                var cmd: std.ArrayList([:0]const u8) = .empty;
-                defer {
-                    for (cmd.items) |item| module_alloc.free(item);
-                    cmd.deinit(module_alloc);
-                }
-                while (env.isNotNil(cmd_list)) : (cmd_list = env.f("cdr", .{cmd_list})) {
-                    const arg = env.f("car", .{cmd_list});
-                    const arg_string = try platform.extractProcessStringAlloc(
-                        module_alloc,
-                        env,
-                        arg,
-                    );
-                    errdefer module_alloc.free(arg_string);
-                    try cmd.append(module_alloc, arg_string);
-                }
-                var process_env = try getProcessEnvironment(module_alloc, env);
-                defer process_env.deinit();
-                const cwd = try platform.extractProcessStringAlloc(
-                    module_alloc,
-                    env,
-                    env.f("expand-file-name", .{env.symbolValue("default-directory")}),
-                );
-                defer module_alloc.free(cwd);
-                const child = try term.spawnNativeProcess(
-                    cmd.items,
-                    &process_env,
-                    cwd,
-                    @intCast(env.openChannel(pipe_val)),
-                );
+                const term = try getHandoffTerm(env, args[0]);
+                const child = try spawnNativePtyHandle(env, term, args[1], args[2]);
                 errdefer {
                     child.terminate() catch |err| {
                         std.log.err("Failed to terminate unreturned native child: {any}", .{err});
+                    };
+                    term.killNativeProcess();
+                    child.refcount.release();
+                }
+                return try env.makeUserPtr(childFinalize, child);
+            }
+        },
+    },
+    .{
+        .name = "ghostel--connection-open-pty",
+        .arity = .{ 3, 3 },
+        .doc =
+        \\Open a native PTY for the generic Ghostel connection surface.
+        \\
+        \\TERM owns the native process directly. COMMAND is a list of argv
+        \\strings and PIPE wakes and closes as the native process reaper exits.
+        \\This entry does not create or mark a TerminalStream.  The returned
+        \\retained child handle is the compatibility child handle.
+        \\
+        \\(ghostel--connection-open-pty TERM COMMAND PIPE)
+        ,
+        .impl = struct {
+            pub fn call(env: emacs.Env, _: isize, args: [*c]emacs.Value) !emacs.Value {
+                const term = try getHandoffTerm(env, args[0]);
+                const child = try spawnNativePtyHandle(env, term, args[1], args[2]);
+                errdefer {
+                    child.terminate() catch |err| {
+                        std.log.err("Failed to terminate unreturned native generic PTY child: {any}", .{err});
                     };
                     term.killNativeProcess();
                     child.refcount.release();
