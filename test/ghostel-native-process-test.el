@@ -61,7 +61,7 @@ newline once the marker is on screen."
            (pipe (make-pipe-process
                   :name "ghostel-native-command-test"
                   :buffer (current-buffer)
-                  ;; The event filter records the framed reaper status
+                  ;; The event filter records the reaper status
                   ;; before deleting the pipe.
                   :filter (lambda (pipe output)
                             (ghostel--events-filter pipe output)
@@ -73,6 +73,7 @@ newline once the marker is on screen."
             (let ((spawn (lambda ()
                            (let ((child (ghostel--spawn-native-process
                                          ghostel--term command pipe)))
+                             (ghostel--bind-native-event-source pipe ghostel--term)
                              (process-put pipe 'ghostel--native-child child)
                              (process-put pipe 'ghostel--native-pid
                                           (ghostel--native-child-pid child))))))
@@ -571,7 +572,7 @@ must not leave a poisoned tail on the pipe."
                        (reverse titles)))))))
 
 (defun ghostel-test-native-process--event-backpressure ()
-  "Check terminal access and buffer teardown without draining a full event pipe."
+  "Check terminal access and teardown before Emacs drains a large event batch."
   (ghostel-test--with-terminal-buffer (buf term 24 80 1000)
     (let* ((directory (make-temp-file "ghostel-native-events-" t))
            (ready (expand-file-name "ready" directory))
@@ -583,11 +584,11 @@ must not leave a poisoned tail on the pipe."
                       "write_all(b'\\x1b]52;c;' + b'm' * (512 * 1024) + b'\\x1b\\\\')"
                       "pathlib.Path(sys.argv[2]).touch()")
                     "\n"))
-           chunks
+           wakes batches
            (pipe (make-pipe-process
                   :name "ghostel-native-events" :buffer buf :noquery t
                   :filter (lambda (process output)
-                            (push output chunks)
+                            (push output wakes)
                             (ghostel--events-filter process output)))))
       (unwind-protect
           (progn
@@ -596,6 +597,7 @@ must not leave a poisoned tail on the pipe."
                     term (list (ghostel-test--python) "-u" "-c" script
                                (ghostel-test--fixture-directory) ready)
                     pipe)))
+              (ghostel--bind-native-event-source pipe term)
               (process-put pipe 'ghostel--native-child child)
               (process-put pipe 'ghostel--native-pid
                            (ghostel--native-child-pid child)))
@@ -616,13 +618,20 @@ must not leave a poisoned tail on the pipe."
             (should (process-live-p pipe))
 
             ;; Resume draining: the complete OSC event must precede the status.
-            (ghostel-test--wait-until
-             (lambda () (not (process-live-p pipe))) pipe 5)
+            (let ((dispatch (symbol-function 'ghostel--native-event)))
+              (cl-letf (((symbol-function 'ghostel--native-event)
+                         (lambda (process kind &optional first second)
+                           (when (and (eq process pipe) (eq kind :batch))
+                             (push first batches))
+                           (funcall dispatch process kind first second))))
+                (ghostel-test--wait-until
+                 (lambda () (not (process-live-p pipe))) pipe 5)))
             (should (integerp (process-get pipe 'ghostel--exit-status)))
+            (should (cl-every (lambda (wake) (string-match-p "\\`!+\\'" wake)) wakes))
             (should (string-search
                      (concat "(ghostel--osc52-handle \"c\" \""
                              (make-string (* 512 1024) ?m) "\")")
-                     (apply #'concat (nreverse chunks)))))
+                     (apply #'concat (nreverse batches)))))
         (when-let* ((child (process-get pipe 'ghostel--native-child)))
           (ghostel--terminate-native-child child))
         (when (process-live-p pipe) (delete-process pipe))
@@ -630,7 +639,7 @@ must not leave a poisoned tail on the pipe."
         (delete-directory directory t)))))
 
 (ert-deftest ghostel-test-native-process-event-pipe-backpressure ()
-  "A full pipe cannot deadlock terminal access or buffer kill, or lose events."
+  "A pending native event batch cannot deadlock teardown or lose exit status."
   :tags '(native)
   ;; An Emacs timer cannot interrupt a native mutex wait. Keep the timeout
   ;; in a separate Emacs so a regression fails instead of hanging the suite.
@@ -701,6 +710,10 @@ must not leave a poisoned tail on the pipe."
                        (lambda (_term _command process)
                          (setq pipe process)
                          child))
+                      ((symbol-function 'ghostel--native-event-source)
+                       (lambda (term)
+                         (should (eq term 'fake-term))
+                         'fake-source))
                       ((symbol-function 'ghostel--native-child-pid)
                        (lambda (handle)
                          (should (eq handle child))
@@ -715,12 +728,281 @@ must not leave a poisoned tail on the pipe."
                 (should (eq process pipe))
                 (should (process-get process 'ghostel-native-pty))
                 (should (eq (process-get process 'ghostel--native-child) child))
+                (should (eq (process-get process 'ghostel--event-source) 'fake-source))
                 (should (equal (process-get process 'ghostel--native-pid) 1234))
                 (should (equal ghostel--pid 1234))
                 (set-process-sentinel process #'ignore)))))
       (when (and pipe (process-live-p pipe))
         (set-process-sentinel pipe #'ignore)
         (delete-process pipe)))))
+
+(ert-deftest ghostel-test-native-connection-open-pty-entry ()
+  "The generic PTY entry opens the native process without terminal-stream routing."
+  :tags '(native)
+  (let ((ghostel-kill-buffer-on-exit nil))
+    (ghostel-test--with-terminal-buffer (buf term 24 80 1000)
+      (let* ((pipe (make-pipe-process
+                    :name "ghostel-native-connection-pty"
+                    :buffer buf
+                    :coding 'utf-8-unix
+                    :filter #'ghostel--events-filter
+                    :noquery t))
+             (script
+              "import sys; print('GHOSTEL_CONNECTION_PTY_READY', flush=True); line=sys.stdin.readline(); print('GHOSTEL_CONNECTION_PTY_REPLY=' + line.rstrip(), flush=True)")
+             child pid)
+        (unwind-protect
+            (progn
+              (setq child
+                    (ghostel--connection-open-pty
+                     term
+                     (list (ghostel-test--python) "-u" "-c" script)
+                     pipe))
+              (should (user-ptrp child))
+              (setq pid (ghostel--native-child-pid child))
+              (should (> pid 0))
+              (process-put pipe 'ghostel--native-child child)
+              (process-put pipe 'ghostel-native-pty t)
+              (process-put pipe 'ghostel--native-pid pid)
+              (setq ghostel--process pipe
+                    ghostel--pid pid)
+              (should (ghostel--bind-native-event-source pipe term))
+              (should-not ghostel--terminal-stream-process)
+              (should-not (process-get pipe 'ghostel--terminal-stream-handle))
+              (should-not (process-get pipe 'ghostel--stream-renderer-term))
+              (should-error
+               (ghostel--connection-open-pty
+                term
+                (list (ghostel-test--python) "-u" "-c" "raise SystemExit(0)")
+                pipe))
+
+              (ghostel-test--wait-for-text "GHOSTEL_CONNECTION_PTY_READY" pipe 5)
+              (ghostel--write-pty
+               term
+               (concat "connection-pty-input"
+                       (if (ghostel-test--windows-p) "\r\n" "\n")))
+              (ghostel-test--wait-for-text
+               "GHOSTEL_CONNECTION_PTY_REPLY=connection-pty-input" pipe 5)
+              (ghostel-test--wait-until
+               (lambda () (not (process-live-p pipe))) pipe 5)
+              (should (= (process-get pipe 'ghostel--exit-status) 0)))
+          (when (and child (fboundp 'ghostel--terminate-native-child))
+            (ignore-errors (ghostel--terminate-native-child child)))
+          (ignore-errors (ghostel--kill-native-process term))
+          (when (process-live-p pipe)
+            (set-process-sentinel pipe #'ignore)
+            (delete-process pipe)))))))
+
+(ert-deftest ghostel-test-native-connection-open-pty-excludes-stream-and-invalid-input ()
+  "The native PTY entry rejects streams, invalid handles, empty commands, and dead pipes."
+  :tags '(native)
+  (let ((ghostel-kill-buffer-on-exit nil))
+    (ghostel-test--with-terminal-buffer (buf term 24 80 1000)
+      (let (live-pipe closed-pipe stream-token)
+        (unwind-protect
+            (progn
+              (setq live-pipe
+                    (make-pipe-process
+                     :name "ghostel-native-pty-invalid-live"
+                     :buffer buf
+                     :coding 'binary
+                     :noquery t))
+              (should-error
+               (ghostel--connection-open-pty nil '("python") live-pipe))
+              (should-error
+               (ghostel--spawn-native-process nil '("python") live-pipe))
+              (should-error
+               (ghostel--connection-open-pty term nil live-pipe))
+
+              (setq closed-pipe
+                    (make-pipe-process
+                     :name "ghostel-native-pty-invalid-closed"
+                     :buffer buf
+                     :coding 'binary
+                     :noquery t))
+              (delete-process closed-pipe)
+              (should-not (process-live-p closed-pipe))
+              (should-error
+               (ghostel--connection-open-pty
+                term '("python") closed-pipe))
+
+              (setq stream-token
+                    (ghostel-open-terminal
+                     :endpoint '(:fed)
+                     :path "/"
+                     :protocol ""
+                     :hello ""))
+              (should (integerp stream-token))
+              (should ghostel--terminal-stream-process)
+              (should-error
+               (ghostel--connection-open-pty
+                term '("python") live-pipe))
+              (ghostel-terminal-close stream-token)
+              (setq stream-token nil)
+              (should-not ghostel--terminal-stream-process))
+          (when (integerp stream-token)
+            (ignore-errors (ghostel-terminal-close stream-token)))
+          (ignore-errors (ghostel--close-current-terminal-stream))
+          (when (and live-pipe (process-live-p live-pipe))
+            (set-process-sentinel live-pipe #'ignore)
+            (delete-process live-pipe))
+          (when (and closed-pipe (process-live-p closed-pipe))
+            (set-process-sentinel closed-pipe #'ignore)
+            (delete-process closed-pipe)))))))
+
+(ert-deftest ghostel-test-native-generic-fed-terminal-entries ()
+  "Generic native terminal entries feed VT, replies, resize, and close barriers."
+  :tags '(native)
+  (let ((ghostel-kill-buffer-on-exit nil))
+    (ghostel-test--with-terminal-buffer (buf term 24 80 1000)
+      (let* ((pipe (make-pipe-process
+                    :name "ghostel-native-generic-terminal"
+                    :buffer buf
+                    :coding 'binary
+                    :filter #'ghostel--events-filter
+                    :noquery t))
+             replies handle resize-id snapshot-id fence-id close-id)
+        (unwind-protect
+            (progn
+              (setq ghostel--pty-out-function
+                    (lambda (bytes) (push bytes replies)))
+              (setq ghostel--terminal-stream-process pipe)
+              (process-put pipe 'ghostel--terminal-kind :generic)
+              (process-put pipe 'ghostel--terminal-generic t)
+              (process-put pipe 'ghostel--terminal-generic-framing :raw)
+
+              (setq handle
+                    (ghostel--connection-open-terminal
+                     term pipe '(:fed) :raw nil))
+              (should (user-ptrp handle))
+              (process-put pipe 'ghostel--terminal-stream-handle handle)
+              (process-put pipe 'ghostel--terminal-token 4242)
+              (should (ghostel--bind-terminal-stream-event-source pipe handle))
+              (should (eq (process-get pipe 'ghostel--terminal-stream-handle)
+                          handle))
+              (should-error
+               (ghostel--connection-open-terminal
+                term pipe '(:fed) :raw nil))
+
+              (should (ghostel--connection-terminal-feed
+                       handle "\e[31" nil 0))
+              (should (ghostel--connection-terminal-feed
+                       handle "mHello" nil 0))
+              (ghostel-test--wait-for-text "Hello" pipe 5)
+
+              (should (ghostel--connection-terminal-feed
+                       handle "\e[" nil 0))
+              (should (ghostel--connection-terminal-feed
+                       handle "6n" nil 0))
+              (ghostel-test--wait-until
+               (lambda () (member "\e[1;6R" replies)) pipe 5)
+
+              (setq resize-id
+                    (ghostel--connection-terminal-resize
+                     handle 40 10 400 200))
+              (should (integerp resize-id))
+              (ghostel-test--wait-until
+               (lambda () (equal '(40 . 10) (ghostel-terminal-size)))
+               pipe 5)
+
+              (setq snapshot-id
+                    (ghostel--connection-terminal-snapshot handle t))
+              (should (integerp snapshot-id))
+              (should (eq t
+                          (ghostel--connection-terminal-snapshot handle nil)))
+
+              (setq fence-id
+                    (ghostel--connection-terminal-fence handle 0))
+              (should (integerp fence-id))
+              (accept-process-output pipe 0.1)
+
+              (setq close-id
+                    (ghostel--connection-terminal-close
+                     handle 4249 "native test close"))
+              (should (equal close-id 4249))
+              (ghostel-test--wait-until
+               (lambda () (not (process-live-p pipe))) pipe 5)
+              (should-not ghostel--terminal-stream-process))
+          (ignore-errors
+            (ghostel--terminal-stream-handle-close handle))
+          (when (process-live-p pipe)
+            (set-process-sentinel pipe #'ignore)
+            (delete-process pipe))
+          (setq ghostel--terminal-stream-process nil))))))
+
+(ert-deftest ghostel-test-native-generic-terminal-entry-invalids ()
+  "Generic native terminal entries reject wrong handles and invalid configuration."
+  :tags '(native)
+  (let ((ghostel-kill-buffer-on-exit nil))
+    (ghostel-test--with-terminal-buffer (buf term 24 80 1000)
+      (let (live-pipe closed-pipe handle)
+        (unwind-protect
+            (progn
+              (should-error
+               (ghostel--connection-open-terminal
+                nil '("pipe") '(:fed) :raw nil))
+              (should-error
+               (ghostel--connection-open-terminal
+                term nil '(:invalid) :raw nil))
+
+              (setq closed-pipe
+                    (make-pipe-process
+                     :name "ghostel-native-generic-terminal-closed"
+                     :buffer buf
+                     :coding 'binary
+                     :noquery t))
+              (delete-process closed-pipe)
+              (should-not (process-live-p closed-pipe))
+              (should-error
+               (ghostel--connection-open-terminal
+                term closed-pipe '(:fed) :raw nil))
+
+              (setq live-pipe
+                    (make-pipe-process
+                     :name "ghostel-native-generic-terminal-invalid"
+                     :buffer buf
+                     :coding 'binary
+                     :filter #'ghostel--events-filter
+                     :noquery t))
+              (should-error
+               (ghostel--connection-open-terminal
+                term live-pipe '(:fed) '(:unknown) nil))
+              (should-error
+               (ghostel--connection-open-terminal
+                term live-pipe '(:fed) :raw
+                '(:delimited :start "\e_" :terminator nil)))
+
+              (should-error
+               (ghostel--connection-open-terminal
+                term live-pipe '(:fed) :raw (lambda (&rest _))))
+              (setq handle
+                    (ghostel--connection-open-terminal
+                     term live-pipe '(:fed) :raw nil))
+              (should (user-ptrp handle))
+              (process-put live-pipe 'ghostel--terminal-kind :generic)
+              (process-put live-pipe 'ghostel--terminal-generic t)
+              (process-put live-pipe 'ghostel--terminal-stream-handle handle)
+              (setq ghostel--terminal-stream-process live-pipe)
+              (should (ghostel--bind-terminal-stream-event-source
+                       live-pipe handle))
+
+              (should-error
+               (ghostel--connection-open-terminal
+                term live-pipe '(:fed) :raw nil))
+              (should-error
+               (ghostel--connection-terminal-feed
+                'not-a-user-ptr "bytes" nil 0))
+              (should-error
+               (ghostel--connection-terminal-resize handle 0 10 0 0))
+              )
+          (ignore-errors
+            (ghostel--terminal-stream-handle-close handle))
+          (when (and live-pipe (process-live-p live-pipe))
+            (set-process-sentinel live-pipe #'ignore)
+            (delete-process live-pipe))
+          (when (and closed-pipe (process-live-p closed-pipe))
+            (set-process-sentinel closed-pipe #'ignore)
+            (delete-process closed-pipe))
+          (setq ghostel--terminal-stream-process nil))))))
 
 (ert-deftest ghostel-test-process-set-window-size-skips-native-pipe ()
   "`ghostel--process-set-window-size' does not resize native event pipes."
