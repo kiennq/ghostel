@@ -1,0 +1,90 @@
+;;; ghostel-rexel-test.el --- Vendored Rexel extension tests -*- lexical-binding: t; -*-
+
+;;; Commentary:
+
+;; Verify the vendored package loads from the Ghostel extension directory.
+
+;;; Code:
+
+(require 'ert)
+(require 'ghostel)
+
+(add-to-list 'load-path
+             (expand-file-name "../extensions/rexel"
+                               (file-name-directory (or load-file-name
+                                                        buffer-file-name))))
+(require 'rexel)
+(require 'rexel-project)
+
+(ert-deftest ghostel-rexel-test-vendored-package-loads ()
+  "The vendored Rexel package and project integration load."
+  (should (featurep 'rexel))
+  (should (featurep 'rexel-project))
+  (should (fboundp 'rexel-attach))
+  (should (fboundp 'rexel-new-session)))
+
+(ert-deftest ghostel-rexel-test-vendored-endpoints ()
+  "The vendored package maps named pipes and plain TCP to Ghostel."
+  (should (equal '(:named-pipe "\\\\.\\pipe\\rexel")
+                 (rexel--ghostel-endpoint "npipe:////./pipe/rexel")))
+  (should (equal '(:tcp "127.0.0.1" 7297)
+                 (rexel--ghostel-endpoint "http://127.0.0.1:7297"))))
+
+(ert-deftest ghostel-rexel-test-websocket-request-targets ()
+  "Control and terminal upgrades keep the endpoint's reverse proxy path."
+  (let ((rexel--ws-connections nil)
+        requests)
+    (cl-letf (((symbol-function 'rexel--ensure-native-module) #'ignore)
+              ((symbol-function 'ghostel-open-connection)
+               (lambda (&rest args) (push args requests) 1))
+              ((symbol-function 'ghostel-open-terminal)
+               (lambda (&rest args) (push args requests) 2)))
+      (dolist (case '(("http://127.0.0.1:7297/proxy/rex" "/proxy/rex"
+                       (:tcp "127.0.0.1" 7297))
+                      ("npipe:////./pipe/rex" "" (:named-pipe "\\\\.\\pipe\\rex"))))
+        (pcase-let ((`(,server ,prefix ,endpoint) case))
+          (setq requests nil)
+          (let* ((ws (rexel--ws-open server "/api/control" "rex.control.v1" nil nil nil))
+                 (message (car requests)))
+            (funcall (plist-get message :on-open) 1)
+            (funcall (plist-get message :on-close) 1 1000 "")
+            (should (= (rexel--ws-close-status ws) 1000)))
+          (with-temp-buffer
+            (setq rexel--conn (rexel--make-conn :endpoint server)
+                  rexel--stream (rexel--make-stream))
+            (rexel--open-stream "hello"))
+          (pcase-let ((`(,terminal ,message) requests))
+            (should (equal (plist-get message :endpoint) endpoint))
+            (should (equal (plist-get terminal :endpoint) endpoint))
+            (should (equal (plist-get message :path) (concat prefix "/api/control")))
+            (should (equal (plist-get terminal :path) (concat prefix "/api/data")))
+            (should (equal (plist-get terminal :hello) "hello"))))))))
+
+(ert-deftest ghostel-rexel-test-terminal-ack-rechecks-stream ()
+  "A terminal callback acknowledges only the stream it actually handled."
+  (with-temp-buffer
+    (let ((buffer (current-buffer))
+          (stream (rexel--make-stream))
+          (token (list nil))
+          acks)
+      (setq rexel--stream stream
+            rexel--data-state 'snapshot)
+      (setf (rexel--stream-native-token stream) token)
+      (cl-letf (((symbol-function 'ghostel-terminal-ack)
+                 (lambda (&rest args) (push (cons (current-buffer) args) acks))))
+        (with-temp-buffer
+          (let ((other (current-buffer)))
+            (funcall (rexel--stream-callback
+                      buffer stream token
+                      (lambda ()
+                        (set-buffer other)
+                        '("marker" . "tail"))
+                      'message)
+                     42)))
+        (funcall (rexel--stream-callback
+                  buffer stream token (lambda () (setq rexel--stream nil)) 'control)
+                 42)
+        (should (equal acks (list (list buffer 42 "marker" "tail"))))))))
+
+(provide 'ghostel-rexel-test)
+;;; ghostel-rexel-test.el ends here
