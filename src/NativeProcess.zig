@@ -9,6 +9,7 @@ const emacs = @import("emacs");
 const loader = @import("dyn_loader_abi");
 const GhostelHandler = @import("handler.zig").GhostelHandler;
 const GhostelTerm = @import("GhostelTerm.zig");
+const NativeEvents = @import("NativeEvents.zig");
 const NativeHandoff = @import("NativeHandoff.zig");
 const RingQueue = @import("RingQueue.zig").RingQueue;
 
@@ -16,7 +17,7 @@ const Backend = switch (builtin.os.tag) {
     .windows => @import("ConPtyProcess.zig"),
     else => @import("PosixPtyProcess.zig"),
 };
-const EventWriter = Backend.EventWriter;
+pub const EventWriter = Backend.EventWriter;
 pub const ChildProcess = Backend.ChildProcess;
 
 const Self = @This();
@@ -120,7 +121,7 @@ child_pid: i64,
 // few writes to Emacs.
 event_buf: std.ArrayList(u8) = .empty,
 event_mutex: EventMutex = .{},
-event_flushing: bool = false,
+events: *NativeEvents = undefined,
 
 owner: *GhostelTerm,
 stream: gt.Stream(GhostelHandler(*Self)),
@@ -257,6 +258,9 @@ pub fn init(
     var event_writer = try EventWriter.init(event_fd);
     errdefer event_writer.close();
 
+    const events = try NativeEvents.create(alloc, io);
+    errdefer events.refcount.release();
+
     var backend = try Backend.init(alloc, io, size, params);
     const child = backend.childHandle();
     errdefer {
@@ -283,6 +287,7 @@ pub fn init(
         .backend = backend,
         .foreground_handle = foreground_handle,
         .event_writer = event_writer,
+        .events = events,
         .replica_name = replica_name,
         .child_pid = child_pid,
         .owner = owner,
@@ -469,7 +474,7 @@ fn prepareHandoffForFinalDrain(self: *Self) bool {
         else => {},
     }
     self.handoff_gate.release(self.io);
-    const has_pending_events = self.hasPendingEventsLocked();
+    const has_pending_events = self.hasPendingEvents();
     self.owner.unlock();
     return has_pending_events;
 }
@@ -576,19 +581,20 @@ fn run(self: *Self) void {
     if (builtin.mode == .debug) emacs.nativeReaderStopped();
 
     const backend = self.backend.takeForReaper();
+    self.events.refcount.retain();
 
     // Let detached cleanup join the reader without waiting for child exit;
-    // the detached reaper owns the child wait and final framed exit event.
+    // the detached reaper owns the child wait and native completion status.
     const reaper_thread = std.Thread.spawn(
         .{ .stack_size = 1024 * 1024 },
         reapChild,
-        .{ backend, self.event_writer },
+        .{ backend, self.event_writer, self.events },
     ) catch |err| {
         log.err(
             "ghostel: failed to spawn reaper thread; reaping inline: {any}",
             .{err},
         );
-        reapChild(backend, self.event_writer);
+        reapChild(backend, self.event_writer, self.events);
         return;
     };
     reaper_thread.detach();
@@ -699,7 +705,7 @@ fn notifyVtUpdate(self: *Self) !void {
 fn notifyVtUpdateWithWriter(self: *Self, writer: anytype) !void {
     self.event_mutex.lock();
     if (self.event_buf.items.len == 0) {
-        if (!self.refresh_enabled.load(.acquire) or self.handoff_gate.isPaused(self.io)) {
+        if (!self.refresh_enabled.load(.acquire)) {
             self.event_mutex.unlock();
             return;
         }
@@ -722,10 +728,6 @@ fn writeEventLocked(self: *Self, data: []const u8) !void {
     try self.event_buf.appendSlice(self.alloc, data);
 }
 
-fn flushEvents(self: *Self) !void {
-    try self.flushEventsWithWriter(&self.event_writer);
-}
-
 fn flushEventsWithWriter(self: *Self, writer: anytype) !void {
     self.event_mutex.lock();
     const len = self.event_buf.items.len;
@@ -733,17 +735,16 @@ fn flushEventsWithWriter(self: *Self, writer: anytype) !void {
         self.event_mutex.unlock();
         return;
     }
-    self.event_flushing = true;
     const batch = self.event_buf.items;
     self.event_mutex.unlock();
 
-    const write_result = writer.write(batch);
+    const write_result = self.events.publish(writer, batch);
 
     self.event_mutex.lock();
-    self.event_flushing = false;
-    if (write_result) |_| {
+    defer self.event_mutex.unlock();
+    // A failed wake does not undo a batch already queued natively.
+    if (if (write_result) |_| true else |err| err == error.NativeEventWakeFailed) {
         if (self.event_buf.items.len < len) {
-            self.event_mutex.unlock();
             return error.EventBufferChanged;
         }
 
@@ -754,38 +755,37 @@ fn flushEventsWithWriter(self: *Self, writer: anytype) !void {
             self.event_buf.items[len..],
         );
         self.event_buf.shrinkRetainingCapacity(remaining);
-        self.event_mutex.unlock();
-    } else |err| {
-        self.event_mutex.unlock();
-        return err;
     }
+    return write_result;
 }
 
-fn hasPendingEventsLocked(self: *Self) bool {
+fn hasPendingEvents(self: *Self) bool {
     self.event_mutex.lock();
     defer self.event_mutex.unlock();
     return self.event_buf.items.len > 0;
 }
 
-fn hasPendingEvents(self: *Self) bool {
-    return self.hasPendingEventsLocked();
-}
-
-fn reapChild(backend: Backend.Reaper, event_writer: EventWriter) void {
+fn reapChild(
+    backend: Backend.Reaper,
+    event_writer: EventWriter,
+    events: *NativeEvents,
+) void {
     var be = backend;
     const pid = be.pid;
-    const exit_code = be.deinitAndWait();
+    const status = be.deinitAndWait();
 
     var writer = event_writer;
-    var buf: [64]u8 = undefined;
-    const marker = std.fmt.bufPrint(&buf, "\x1e{} {}\n", .{ pid, exit_code }) catch unreachable;
-    writer.write(marker) catch |err| log.warn("ghostel: failed to write native exit event: {any}", .{err});
+    writer.onThreadEnter();
+    defer EventWriter.onThreadExit();
+    events.finishPty(&writer, pid, status);
     writer.close();
+    events.refcount.release();
 }
 
 pub fn deinit(self: *Self) void {
     if (self.detached.swap(true, .acq_rel)) return;
 
+    self.events.cancelPublish();
     self.detachOutput();
     self.enqueue(.stop) catch |err| switch (err) {
         error.ProcessExited => {},
@@ -830,6 +830,7 @@ fn cleanupDetached(self: *Self) void {
     // Retire before join so a copied PTY descriptor cannot suppress hangup.
     self.retireForegroundHandle();
     self.thread.join();
+    self.events.refcount.release();
     self.backend.closeWakeEndpoints();
     self.discardCommands();
     self.event_buf.deinit(self.alloc);
@@ -841,7 +842,7 @@ const RecordingEventWriter = struct {
     alloc: Allocator,
     bytes: std.ArrayList(u8) = .empty,
 
-    fn write(self: *@This(), data: []const u8) !void {
+    pub fn write(self: *@This(), data: []const u8) !void {
         try self.bytes.appendSlice(self.alloc, data);
     }
 
@@ -850,12 +851,14 @@ const RecordingEventWriter = struct {
     }
 };
 
-fn makeTestProcess(io: std.Io) Self {
+fn makeTestProcess(io: std.Io) !Self {
+    const events = try NativeEvents.create(std.testing.allocator, io);
     return .{
         .alloc = std.testing.allocator,
         .io = io,
         .backend = undefined,
         .event_writer = .{ .fd = -1 },
+        .events = events,
         .replica_name = undefined,
         .child_pid = 4242,
         .owner = undefined,
@@ -884,8 +887,9 @@ test "event serialization does not write while buffering" {
 
 test "paused empty VT update does not write a refresh" {
     var threaded: std.Io.Threaded = .init_single_threaded;
-    var process = makeTestProcess(threaded.io());
+    var process = try makeTestProcess(threaded.io());
     defer process.event_buf.deinit(process.alloc);
+    defer process.events.refcount.release();
     process.setRefreshEnabled(false);
 
     var writer = RecordingEventWriter{ .alloc = std.testing.allocator };
@@ -894,12 +898,17 @@ test "paused empty VT update does not write a refresh" {
     try process.notifyVtUpdateWithWriter(&writer);
     try std.testing.expectEqualSlices(u8, "", writer.bytes.items);
     try std.testing.expectEqual(@as(usize, 0), process.event_buf.items.len);
+    switch (process.events.take()) {
+        .idle => {},
+        else => return error.ExpectedIdleNativeEventQueue,
+    }
 }
 
 test "semantic callbacks flush while refresh notifications are paused" {
     var threaded: std.Io.Threaded = .init_single_threaded;
-    var process = makeTestProcess(threaded.io());
+    var process = try makeTestProcess(threaded.io());
     defer process.event_buf.deinit(process.alloc);
+    defer process.events.refcount.release();
     process.setRefreshEnabled(false);
 
     var writer = RecordingEventWriter{ .alloc = std.testing.allocator };
@@ -908,28 +917,45 @@ test "semantic callbacks flush while refresh notifications are paused" {
     process.effect("ghostel--bell", .{});
     try process.notifyVtUpdateWithWriter(&writer);
 
-    try std.testing.expectEqualSlices(u8, "(ghostel--bell)", writer.bytes.items);
+    try std.testing.expectEqualSlices(u8, "!", writer.bytes.items);
     try std.testing.expectEqual(@as(usize, 0), process.event_buf.items.len);
+    switch (process.events.take()) {
+        .batch => |batch| try std.testing.expectEqualStrings("(ghostel--bell)", batch),
+        else => return error.ExpectedNativeEventBatch,
+    }
 }
 
 test "refresh notifications are active by default and resume when enabled" {
     var threaded: std.Io.Threaded = .init_single_threaded;
-    var process = makeTestProcess(threaded.io());
+    var process = try makeTestProcess(threaded.io());
     defer process.event_buf.deinit(process.alloc);
+    defer process.events.refcount.release();
 
     var writer = RecordingEventWriter{ .alloc = std.testing.allocator };
     defer writer.deinit();
 
     try process.notifyVtUpdateWithWriter(&writer);
-    try std.testing.expectEqualSlices(u8, "()", writer.bytes.items);
+    try std.testing.expectEqualSlices(u8, "!", writer.bytes.items);
+    switch (process.events.take()) {
+        .batch => |batch| try std.testing.expectEqualStrings("()", batch),
+        else => return error.ExpectedNativeEventBatch,
+    }
 
     process.setRefreshEnabled(false);
     try process.notifyVtUpdateWithWriter(&writer);
-    try std.testing.expectEqualSlices(u8, "()", writer.bytes.items);
+    try std.testing.expectEqualSlices(u8, "!", writer.bytes.items);
+    switch (process.events.take()) {
+        .idle => {},
+        else => return error.ExpectedIdleNativeEventQueue,
+    }
 
     process.setRefreshEnabled(true);
     try process.notifyVtUpdateWithWriter(&writer);
-    try std.testing.expectEqualSlices(u8, "()()", writer.bytes.items);
+    try std.testing.expectEqualSlices(u8, "!!", writer.bytes.items);
+    switch (process.events.take()) {
+        .batch => |batch| try std.testing.expectEqualStrings("()", batch),
+        else => return error.ExpectedNativeEventBatch,
+    }
 }
 
 test "detached output does not touch owner" {
@@ -951,23 +977,11 @@ test "terminal replies reject PTY capacity waits" {
     try std.testing.expectError(error.TerminalReplyWouldBlock, cancellation.check());
 }
 
-test "handoff sticky event gate suppresses refreshes" {
-    var threaded: std.Io.Threaded = .init_single_threaded;
-    var process = makeTestProcess(threaded.io());
-    defer process.event_buf.deinit(process.alloc);
-    process.handoff_gate.pause(process.io);
-
-    var writer = RecordingEventWriter{ .alloc = std.testing.allocator };
-    defer writer.deinit();
-
-    try process.notifyVtUpdateWithWriter(&writer);
-    try std.testing.expectEqualSlices(u8, "", writer.bytes.items);
-}
-
 test "native effect callback queues one complete Lisp form" {
     var threaded: std.Io.Threaded = .init_single_threaded;
-    var process = makeTestProcess(threaded.io());
+    var process = try makeTestProcess(threaded.io());
     defer process.event_buf.deinit(process.alloc);
+    defer process.events.refcount.release();
 
     const form = "(ghostel--bell)";
     try std.testing.expect(nativeEffectCallback(

@@ -73,7 +73,7 @@ Customize this when downloading pre-built modules from a fork or mirror."
 
 ;;; Automatic download and compilation of native module
 
-(defconst ghostel--minimum-module-version "0.69.0"
+(defconst ghostel--minimum-module-version "0.70.1"
   "Minimum native module version required by this Elisp version.
 Bump this only when the Elisp code requires a newer native module
 \(e.g. new Zig-exported function or changed calling convention).")
@@ -138,7 +138,15 @@ DIR is the fallback when no custom directory is configured."
     ghostel--comint-filter
     ghostel--comint-set-palette
     ghostel--write-pty
-    ghostel--spawn-native-process
+    ghostel--open-connection
+    ghostel--connection-send
+    ghostel--connection-feed
+    ghostel--connection-close
+    ghostel--drain-connection-events
+    ghostel--connection-terminal-ack
+    ghostel--connection-terminal-fence
+    ghostel--connection-terminal-resize
+    ghostel--connection-terminal-snapshot
     ghostel--kill-native-process
     ghostel--terminate-native-child
     ghostel--native-child-pid
@@ -306,10 +314,10 @@ for compatibility with older callers and is otherwise ignored."
 (defun ghostel-reload-module (&optional close-live)
   "Reload the loader-managed Ghostel runtime bundle from disk.
 
-By default, migrate supported native PTY buffers without closing
-their sessions.  Buffers that cannot migrate stay on their current
-generation.  With prefix argument CLOSE-LIVE, terminate live Ghostel
-sessions before reloading."
+By default, migrate supported native PTY and WebSocket terminal buffers
+without closing their sessions.  Buffers that cannot migrate stay on
+their current generation.  With prefix argument CLOSE-LIVE, terminate
+live Ghostel sessions before reloading."
   (interactive "P")
   (require 'ghostel)
   (if close-live
