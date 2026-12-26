@@ -4,7 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.70.1] — 2026-12-20
+
+### Changed
+- Use `ghostel-open-connection` for terminal streams and specify WebSocket options in `:framing`. `ghostel-connection-send` takes data first and optional `(:opcode OPCODE)` metadata. The former connection forms require migration.
+
+### Fixed
+- Rexel typing no longer waits up to 250 ms per batch over native Windows named
+  pipes or TCP WebSockets.
+
+## [0.70.0] — 2026-12-17
+
 ### Added
+- Add native WebSocket framing and terminal streaming for Rexel.
 - `ghostel-fit-glyphs` scales the glyphs of a string that are taller than
   the font of the line showing it, for packages that show program status
   labels in a tab line or header line.
@@ -23,6 +35,8 @@ All notable changes to this project will be documented in this file.
   `/bin/sh`.
 
 ### Fixed
+- Reload compatible native PTY and WebSocket renderers without moving VT parsing
+  off the reader thread.
 - An emoji status label and the password label keep the mode line at the
   height of its font.  With an emoji font taller than the text font the
   mode line grew while a label showed, so the terminal lost a row and the

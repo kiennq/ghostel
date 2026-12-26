@@ -20,7 +20,8 @@ HYPOTHESIS_FAILURE_DIR ?= $(abspath .build/hypothesis-failure)
 
 ELISP_FILES := $(filter-out %-autoloads.el,$(wildcard lisp/ghostel*.el) \
                                       $(wildcard extensions/evil-ghostel/*.el) \
-                                      $(wildcard extensions/consult-ghostel/*.el))
+                                      $(wildcard extensions/consult-ghostel/*.el) \
+                                      $(wildcard extensions/rexel/*.el))
 PACKAGE_FILES := $(shell grep -l '^;; Package-Requires:' $(ELISP_FILES) 2>/dev/null)
 CORE_PACKAGE_FILE := $(firstword $(filter lisp/%,$(PACKAGE_FILES)))
 ELISP := $(CORE_PACKAGE_FILE) $(filter-out $(CORE_PACKAGE_FILE),$(ELISP_FILES))
@@ -71,7 +72,7 @@ NATIVE_MODULE_ARTIFACTS := $(LOADER_MODULE) $(MODULE) $(MODULE_MANIFEST)
 ZIG_SOURCES := $(wildcard src/*.zig src/*.c src/*.h build.zig build.zig.zon symbols.map) \
                $(wildcard vendor/*.h vendor/stb/*.h)
 
-.PHONY: all build check test test-native test-zig test-hypothesis test-hypothesis-cases test-all test-evil test-consult lint melpazoid melpazoid-ghostel melpazoid-evil-ghostel melpazoid-consult-ghostel byte-compile checkdoc docquotes package-lint bench bench-quick bench-e2e bench-tui-partial html clean regen-terminfo
+.PHONY: all build check test test-native test-zig test-hypothesis test-hypothesis-cases test-all test-evil test-consult lint melpazoid melpazoid-ghostel melpazoid-evil-ghostel melpazoid-consult-ghostel melpazoid-rexel byte-compile checkdoc docquotes package-lint bench bench-quick bench-e2e bench-tui-partial html clean regen-terminfo
 
 # Recommended invocation: `make -j$(nproc) all' on Linux,
 # `make -j$(sysctl -n hw.ncpu) all' on macOS.  GNU make 4+ also accepts
@@ -128,6 +129,14 @@ extensions/evil-ghostel/%.elc: extensions/evil-ghostel/%.el $(filter lisp/%.elc,
 extensions/consult-ghostel/%.elc: extensions/consult-ghostel/%.el $(filter lisp/%.elc,$(ELC)) | $(CONSULT_DIR) $(MARGINALIA_DIR)
 	$(EMACS) --batch $(EMACSFLAGS) -Q -L "$(CONSULT_DIR)" -L "$(MARGINALIA_DIR)" -L lisp -L extensions/consult-ghostel \
 		--eval "(setq byte-compile-error-on-warn t load-prefer-newer t)" -f batch-byte-compile $<
+
+extensions/rexel/%.elc: extensions/rexel/%.el $(filter lisp/%.elc,$(ELC))
+	$(EMACS) --batch $(EMACSFLAGS) -Q -L lisp -L extensions/rexel \
+		--eval "(setq byte-compile-error-on-warn t load-prefer-newer t)" -f batch-byte-compile $<
+
+extensions/rexel/rexel-port-forward.elc: extensions/rexel/rexel-transfer.elc
+extensions/rexel/rexel.elc: extensions/rexel/rexel-transfer.elc extensions/rexel/rexel-port-forward.elc extensions/rexel/rexel-ssh.elc
+extensions/rexel/rexel-project.elc: extensions/rexel/rexel.elc
 
 # Per-topic test files.  Each file becomes its own Make target with a
 # per-file stamp under .build/tests/, so `make -jN' parallelises test
@@ -249,7 +258,7 @@ docquotes: $(DOCQUOTE_FILES)
 	$(EMACS) --batch $(EMACSFLAGS) -Q -l $(LINT_HELPERS) \
 		-f ghostel-lint-docquotes $(DOCQUOTE_FILES)
 
-melpazoid: melpazoid-ghostel melpazoid-evil-ghostel melpazoid-consult-ghostel
+melpazoid: melpazoid-ghostel melpazoid-evil-ghostel melpazoid-consult-ghostel melpazoid-rexel
 
 $(MELPAZOID_DIR):
 	git clone https://github.com/riscy/melpazoid.git "$@"
@@ -266,6 +275,11 @@ melpazoid-evil-ghostel: | $(MELPAZOID_DIR)
 
 melpazoid-consult-ghostel: | $(MELPAZOID_DIR)
 	RECIPE='(consult-ghostel :fetcher github :repo "dakra/ghostel" :files ("extensions/consult-ghostel/consult-ghostel.el"))' \
+		LOCAL_REPO=$(CURDIR) \
+		make -C "$(MELPAZOID_DIR)"
+
+melpazoid-rexel: | $(MELPAZOID_DIR)
+	RECIPE='(rexel :fetcher github :repo "kiennq/ghostel" :files ("extensions/rexel/*.el" "extensions/rexel/LICENSE"))' \
 		LOCAL_REPO=$(CURDIR) \
 		make -C "$(MELPAZOID_DIR)"
 
