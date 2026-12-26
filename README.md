@@ -49,6 +49,19 @@ Then `M-x ghostel` to open a terminal. That's it.
 See [installation](https://dakra.github.io/ghostel/#installation) for different
 installation instructions.
 
+Rexel is vendored as an optional extension for attaching to Rex sessions:
+
+```emacs-lisp
+(use-package rexel
+  :vc (:url "https://github.com/kiennq/ghostel"
+       :lisp-dir "extensions/rexel"
+       :rev :newest))
+```
+
+It requires Ghostel 0.70.0 or later and a Rex server. See
+[extensions/rexel](extensions/rexel/README.md) for manual installation and
+Windows named-pipe setup.
+
 ## A fuller example
 
 This example shows more features and how you can add custom keybindings

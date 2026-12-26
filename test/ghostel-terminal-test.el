@@ -704,7 +704,7 @@ state from the wrong buffer after feeding output to the native module."
       (kill-buffer ghostel-buf)
       (kill-buffer other-buf))))
 
-(ert-deftest ghostel-test-events-filter-preserves-buffer ()
+(ert-deftest ghostel-test-native-event-batch-preserves-buffer ()
   "Native event callbacks do not leak buffer switches into invalidation."
   (let ((ghostel-buf (generate-new-buffer " *ghostel-test-events-buf*"))
         (other-buf (generate-new-buffer " *ghostel-test-events-other*"))
@@ -716,19 +716,19 @@ state from the wrong buffer after feeding output to the native module."
                       :name "ghostel-test-events"
                       :buffer ghostel-buf
                       :noquery t))
+          (process-put pipe 'ghostel--connection-handle 'test-handle)
           (with-current-buffer ghostel-buf
             (cl-letf (((symbol-function 'ghostel--invalidate)
                        (lambda () (setq invalidate-called (current-buffer)))))
-              (ghostel--events-filter
-               pipe
+              (ghostel--native-event
+               pipe :batch
                (format "(set-buffer %S)(setq-local ghostel-test--event-buffer-ok t)"
                        (buffer-name other-buf))))
             (should (eq (current-buffer) ghostel-buf))
             (should (eq invalidate-called ghostel-buf))
             (should (bound-and-true-p ghostel-test--event-buffer-ok))
             (should-not (local-variable-p 'ghostel-test--event-buffer-ok
-                                          other-buf))
-            (should (null (process-get pipe 'ghostel--event-buf)))))
+                                          other-buf))))
       (when (and pipe (process-live-p pipe))
         (delete-process pipe))
       (when (buffer-live-p ghostel-buf)
@@ -977,7 +977,7 @@ state from the wrong buffer after feeding output to the native module."
         (redraw-called nil))
     (unwind-protect
         (with-temp-buffer
-          (process-put pipe 'ghostel-native-pty t)
+          (process-put pipe 'ghostel--connection-kind :pty)
           (delete-process pipe)
           (let ((ghostel--term 'fake)
                 (ghostel--process pipe)
