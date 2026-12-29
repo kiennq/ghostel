@@ -136,6 +136,7 @@ extensions/rexel/%.elc: extensions/rexel/%.el $(filter lisp/%.elc,$(ELC))
 
 extensions/rexel/rexel-port-forward.elc: extensions/rexel/rexel-transfer.elc
 extensions/rexel/rexel.elc: extensions/rexel/rexel-transfer.elc extensions/rexel/rexel-port-forward.elc extensions/rexel/rexel-ssh.elc
+extensions/rexel/rexel-hub.elc: extensions/rexel/rexel.elc
 extensions/rexel/rexel-project.elc: extensions/rexel/rexel.elc
 
 # Per-topic test files.  Each file becomes its own Make target with a

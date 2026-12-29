@@ -77,6 +77,7 @@
 (declare-function ghostel-connection-close "ghostel" (conn &optional status reason))
 (declare-function ghostel-connection-ack "ghostel" (conn mode &optional tail))
 (declare-function ghostel-ensure-module "ghostel-module-install" ())
+(autoload 'rexel-hub "rexel-hub" nil t)
 
 (defvar ghostel-annotation-function)
 (defvar ghostel-buffer-name-function)
@@ -4450,6 +4451,7 @@ block's, and each call reopens the one closed before on that server."
                      ("$" . rexel-rename-session)
                      ("u" . rexel-upload-file)
                      ("f" . rexel-port-forward)
+                     ("l" . rexel-hub)
                      ("x" . rexel-close-block)
                      ("/" . rexel-undo-close)
                      ("d" . rexel-detach)))
@@ -4480,6 +4482,7 @@ Each key is also bound with Control.")
     ["Attach to Session..." rexel-attach]
     ["New Session..." rexel-new-session]
     ["Rename Session..." rexel-rename-session]
+    ["Hub" rexel-hub :help "Show live status of Rex terminals"]
     ["Detach" rexel-detach :help "Kill the buffers, keep the session running"]
     "--"
     ["Upload File..." rexel-upload-file]
