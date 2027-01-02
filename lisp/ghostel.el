@@ -326,6 +326,25 @@ Set to nil or 0 to disable the fallback."
            (user-error "%s must be nil or a non-negative number" sym))
          (set-default sym val)))
 
+(defcustom ghostel-hidden-cursor-redraw-timeout 0.04
+  "Maximum seconds to defer redraws when cursor visibility drops.
+Programs without DECSET 2026 (such as Windows ConPTY and PowerShell
+PSReadLine) hide the cursor with CSI ? 25 l while repainting and show
+it again with CSI ? 25 h.  When the last rendered frame had a visible
+cursor and mode 25 is currently off, Ghostel defers intermediate paints
+up to this timeout so split repaints render as one frame.  Applications
+that keep the cursor hidden continuously pay this delay at most once.
+
+Set to nil or 0 to disable."
+  :type '(choice (const :tag "Disabled (nil)" nil)
+                 (const :tag "Disabled (0)" 0)
+                 (number :tag "Seconds"))
+  :set (lambda (sym val)
+         (unless (or (null val)
+                     (and (numberp val) (>= val 0)))
+           (user-error "%s must be nil or a non-negative number" sym))
+         (set-default sym val)))
+
 (defcustom ghostel-inhibit-redraw-functions nil
   "Abnormal hook run before a ghostel buffer redraw.
 Each function is called with the buffer as its sole argument, with
@@ -1153,6 +1172,10 @@ callbacks and process exit remain live regardless of this flag.")
 (defvar-local ghostel--synchronized-output-redraw-deadline nil
   "Absolute time when synchronized-output redraw skipping must stop.
 Nil means no DECSET 2026 fallback redraw is pending.")
+
+(defvar-local ghostel--hidden-cursor-redraw-deadline nil
+  "Absolute time when visible-to-hidden mode 25 redraw deferral must stop.
+Nil means no hidden-cursor deferral is pending.")
 
 (defvar-local ghostel--force-next-redraw nil
   "When non-nil, redraw regardless of synchronized output mode.")
@@ -4971,6 +4994,7 @@ EVENT is the state-change description passed by Emacs."
         (setq ghostel--redraw-timer nil
               ghostel--redraw-timer-deadline nil
               ghostel--synchronized-output-redraw-deadline nil
+              ghostel--hidden-cursor-redraw-deadline nil
               ghostel--pending-redraw nil)
         (ghostel--cancel-password-confirm-timer)
         ;; Deferred, so that effects from the last output are applied first.
@@ -5501,32 +5525,48 @@ requesting catch-up so a quiet child cannot leave the display stale."
   "Return seconds from NOW until DEADLINE, never less than zero."
   (max 0 (float-time (time-subtract deadline now))))
 
+(defun ghostel--defer-redraw-until-deadline (buffer deadline-var timeout
+                                                    &optional force-on-expiry)
+  "Defer BUFFER's redraw until TIMEOUT elapses, tracking it in DEADLINE-VAR.
+Return non-nil while deferred.  When the deadline expires, return nil and
+set `ghostel--force-next-redraw' if FORCE-ON-EXPIRY is non-nil."
+  (let ((deadline (symbol-value deadline-var))
+        (now (current-time)))
+    (cond
+     ((null deadline)
+      (set deadline-var (time-add now timeout))
+      (ghostel--schedule-redraw timeout buffer t)
+      t)
+     ((time-less-p now deadline)
+      (ghostel--schedule-redraw
+       (ghostel--synchronized-output-redraw-delay deadline now)
+       buffer t)
+      t)
+     (t
+      (when force-on-expiry
+        (setq ghostel--force-next-redraw t))
+      nil))))
+
 (defun ghostel--defer-synchronized-output-redraw-p (buffer)
-  "Return non-nil when BUFFER redraw should wait for DECSET 2026.
-When the synchronized-output timeout expires, set
-`ghostel--force-next-redraw' and return nil so the caller renders the
-current terminal state."
+  "Return non-nil when BUFFER should defer a mid-frame redraw.
+Defers while DECSET 2026 is open (up to `ghostel-synchronized-output-timeout')
+or when mode 25 drops from visible to hidden (up to
+`ghostel-hidden-cursor-redraw-timeout')."
   (and (not ghostel--force-next-redraw)
-       (ghostel--mode-enabled ghostel--term 2026)
-       (let ((timeout (ghostel--synchronized-output-timeout-delay))
-             (now (current-time)))
-         (cond
-          ((not timeout)
-           t)
-          ((null ghostel--synchronized-output-redraw-deadline)
-           (setq ghostel--synchronized-output-redraw-deadline
-                 (time-add now timeout))
-           (ghostel--schedule-redraw timeout buffer t)
-           t)
-          ((time-less-p now ghostel--synchronized-output-redraw-deadline)
-           (ghostel--schedule-redraw
-            (ghostel--synchronized-output-redraw-delay
-             ghostel--synchronized-output-redraw-deadline now)
-            buffer t)
-           t)
-          (t
-           (setq ghostel--force-next-redraw t)
-           nil)))))
+       (cond
+        ((ghostel--mode-enabled ghostel--term 2026)
+         (let ((timeout (ghostel--synchronized-output-timeout-delay)))
+           (if (not timeout)
+               t
+             (ghostel--defer-redraw-until-deadline
+              buffer 'ghostel--synchronized-output-redraw-deadline timeout t))))
+        ((and ghostel--cursor-style
+              (numberp ghostel-hidden-cursor-redraw-timeout)
+              (> ghostel-hidden-cursor-redraw-timeout 0)
+              (not (ghostel--mode-enabled ghostel--term 25)))
+         (ghostel--defer-redraw-until-deadline
+          buffer 'ghostel--hidden-cursor-redraw-deadline
+          ghostel-hidden-cursor-redraw-timeout)))))
 
 (defun ghostel--invalidate ()
   "Schedule renderable output and retain deferred output for redisplay.
@@ -5983,7 +6023,8 @@ BUFFER is not selected, or when BUFFER has no visible render window."
         ;; Skip during synchronized output unless forced by scroll/resize
         ;; or the synchronized-output timeout fallback has expired.
         (unless (ghostel--defer-synchronized-output-redraw-p buffer)
-          (setq ghostel--synchronized-output-redraw-deadline nil)
+          (setq ghostel--synchronized-output-redraw-deadline nil
+                ghostel--hidden-cursor-redraw-deadline nil)
           ;; Pause line mode if alt-screen just turned on.  This must run
           ;; before the snapshot so a pause can take ownership of its input.
           (ghostel--line-mode-pre-redraw)
@@ -6800,6 +6841,7 @@ spawn after initialization.  With BRIDGED non-nil none will be, and
           ghostel--pending-redraw nil
           ghostel--redraw-timer-deadline nil
           ghostel--synchronized-output-redraw-deadline nil
+          ghostel--hidden-cursor-redraw-deadline nil
           ghostel--plain-link-detection-timer nil
           ghostel--force-next-redraw nil
           ghostel--repair-pending nil

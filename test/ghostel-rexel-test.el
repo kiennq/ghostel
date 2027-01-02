@@ -597,5 +597,50 @@ HOST, SESSION-ID and LABEL identify its fake session."
           (should (string-match-p "devbox" seen-prompt))
           (should (equal disconnected (list local))))))))
 
+(ert-deftest ghostel-rexel-test-pty-out-pipelines-ordered-client-action ()
+  "Typed bytes pipeline via ordered `client.action' without stop-and-wait."
+  (with-temp-buffer
+    (let* ((conn (rexel--make-conn :client-id "client-1"))
+           (rexel--out-max-inflight 2)
+           sent)
+      (setq rexel--conn conn
+          rexel--session-id "session-1"
+          rexel--block-id "block-1")
+      (cl-letf (((symbol-function 'rexel--request)
+               (lambda (_conn method payload cb)
+                 (push (list method payload cb) sent))))
+        ;; First two writes pipeline immediately without waiting for replies.
+        (rexel--pty-out "a")
+        (rexel--pty-out "b")
+        (should (= (length sent) 2))
+        (should (= rexel--out-inflight 2))
+        ;; Third and fourth writes coalesce while at the in-flight cap.
+        (rexel--pty-out "c")
+        (rexel--pty-out "d")
+        (should (= (length sent) 2))
+        (should (equal rexel--out-pending "cd"))
+        ;; One reply drains the coalesced chunk as a third ordered action.
+        (funcall (nth 2 (nth 1 sent)) nil nil)
+        (should (= (length sent) 3))
+        (should (= rexel--out-inflight 2))
+        (should-not rexel--out-pending)
+        (let ((ordered (nreverse sent)))
+          (should (equal (mapcar #'car ordered)
+                       '("client.action" "client.action" "client.action")))
+          (should (equal (mapcar (lambda (req)
+                                 (alist-get 'action (cadr req)))
+                               ordered)
+                       '("com.superlogical.terminal.write"
+                         "com.superlogical.terminal.write"
+                         "com.superlogical.terminal.write")))
+          (should (equal (mapcar (lambda (req)
+                                 (alist-get 'data (alist-get 'args (cadr req))))
+                               ordered)
+                       '("a" "b" "cd")))
+          ;; Remaining replies return the counter to zero.
+          (funcall (nth 2 (nth 1 ordered)) nil nil)
+          (funcall (nth 2 (nth 2 ordered)) nil nil)
+          (should (= rexel--out-inflight 0)))))))
+
 (provide 'ghostel-rexel-test)
 ;;; ghostel-rexel-test.el ends here

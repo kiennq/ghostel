@@ -1470,8 +1470,11 @@ Nil until the answer to `data.connect'.")
 (defvar-local rexel--out-pending nil
   "Typed bytes not yet sent to the server.")
 
-(defvar-local rexel--out-inflight nil
-  "The connection a `terminal.write' is in flight on, or nil.")
+(defvar-local rexel--out-inflight 0
+  "Number of terminal writes currently in flight on `rexel--conn'.")
+
+(defvar rexel--out-max-inflight 32
+  "Maximum number of pipelined terminal writes in flight per block.")
 
 (defvar-local rexel--shell-pid nil
   "Pid of the block's shell, from the processes Rex reports.")
@@ -1833,10 +1836,10 @@ block only for one attached to its session."
         (when (eq rexel--conn conn)
           ;; The server may have run the write whose answer was lost, so
           ;; it is not sent again.
-          (when rexel--out-inflight
+          (when (> rexel--out-inflight 0)
             (message "rexel: %s: keys typed as the connection dropped may be lost"
                      (buffer-name)))
-          (setq rexel--out-inflight nil
+          (setq rexel--out-inflight 0
                 rexel--size-inflight nil
                 rexel--theme-inflight nil)
           (unless rexel--data-state
@@ -2085,7 +2088,7 @@ BUFFER-OR-NAME is as for `ghostel-make-terminal'."
     (unless (eq rexel--conn conn)
       (rexel--forwards-close (rexel--buffer-forwards (current-buffer)))
       (setq rexel--out-pending nil
-            rexel--out-inflight nil
+            rexel--out-inflight 0
             rexel--size-inflight nil
             rexel--theme-inflight nil
             rexel--ports 'unknown
@@ -2257,29 +2260,31 @@ A frame whose focus Emacs cannot tell reports no focus change."
 
 (defun rexel--pty-out (data)
   "Type DATA, bytes from ghostel's key encoder, into this block.
-The server runs block methods concurrently, so writes are sent one
-at a time and bytes typed meanwhile are coalesced into the next."
+Writes are pipelined through ordered `client.action' calls so typing
+does not wait on round-trip replies; bytes coalesce only when the
+in-flight cap or a reattach or move barrier holds them back."
   (if (null rexel--conn)
       (message "rexel: not connected; use M-x rexel-attach")
     (setq rexel--out-pending (concat rexel--out-pending data))
     (rexel--flush-out (current-buffer))))
 
 (defun rexel--flush-out (buf)
-  "Send BUF's pending typed bytes unless a write is in flight."
+  "Send BUF's pending typed bytes through ordered `client.action' calls."
   (with-current-buffer buf
     (when (and (rexel--ready-p rexel--conn)
-               (not (eq rexel--out-inflight rexel--conn))
+               (< rexel--out-inflight rexel--out-max-inflight)
                (not (member rexel--session-id (rexel--conn-attaching rexel--conn)))
                (not (assoc rexel--block-id (rexel--conn-moving rexel--conn)))
                (> (length rexel--out-pending) 0))
       (let ((data rexel--out-pending)
             (conn rexel--conn))
-        (setq rexel--out-pending nil
-              rexel--out-inflight conn)
+        (setq rexel--out-pending nil)
+        (cl-incf rexel--out-inflight)
         (condition-case err
             (rexel--request
-             conn "com.superlogical.terminal.write"
-             `((session_id . ,rexel--session-id)
+             conn "client.action"
+             `((action . "com.superlogical.terminal.write")
+               (session_id . ,rexel--session-id)
                (block_id . ,rexel--block-id)
                (args . ((data . ,(decode-coding-string data 'utf-8-unix)))))
              (lambda (_result err)
@@ -2287,10 +2292,11 @@ at a time and bytes typed meanwhile are coalesced into the next."
                  (message "rexel: terminal.write: %s" (rexel--error-string err)))
                (when (buffer-live-p buf)
                  (with-current-buffer buf
-                   (setq rexel--out-inflight nil)
-                   (rexel--flush-out buf)))))
+                   (when (eq rexel--conn conn)
+                     (setq rexel--out-inflight (max 0 (1- rexel--out-inflight)))
+                     (rexel--flush-out buf))))))
           (error
-           (setq rexel--out-inflight nil)
+           (setq rexel--out-inflight (max 0 (1- rexel--out-inflight)))
            (message "rexel: dropped %d typed bytes: %s"
                     (length data) (error-message-string err))))))))
 

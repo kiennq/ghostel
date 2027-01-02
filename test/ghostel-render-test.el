@@ -2336,6 +2336,57 @@ synchronized-output skip that stranded the content (#456)."
     (should (string-match-p "UPDATED-CONTENT" (buffer-string)))
     (should-not (string-match-p "BASELINE-CONTENT" (buffer-string)))))
 
+(ert-deftest ghostel-test-hidden-cursor-defers-until-visible-or-timeout ()
+  "Visible-to-hidden mode 25 defers split repaints until show or timeout."
+  :tags '(native)
+  (let ((buf (generate-new-buffer " *ghostel-test-hidden-cursor-defer*"))
+        (ghostel-hidden-cursor-redraw-timeout 0.04)
+        (ghostel-redraw-only-when-selected-window nil)
+        (ghostel-detect-password-prompts nil))
+    (unwind-protect
+        (with-current-buffer buf
+          (set-window-buffer (selected-window) buf)
+          (ghostel-mode)
+          (setq ghostel--term (ghostel--new 6 80 100)
+                ghostel--term-rows 6
+                ghostel--term-cols 80)
+          ;; Initial paint with visible cursor records non-nil cursor style.
+          (ghostel--write-vt ghostel--term "prompt ")
+          (ghostel--redraw-now buf)
+          (should (string-match-p "prompt" (buffer-string)))
+          (should ghostel--cursor-style)
+          ;; Hiding cursor mid-repaint defers the torn frame.
+          (ghostel--write-vt ghostel--term "\e[?25lHALF-DRAWN")
+          (ghostel--redraw-now buf)
+          (should-not (string-match-p "HALF-DRAWN" (buffer-string)))
+          (should ghostel--hidden-cursor-redraw-deadline)
+          ;; Restoring cursor visibility paints the complete frame at once.
+          (ghostel--write-vt ghostel--term " COMPLETE\e[?25h")
+          (ghostel--redraw-now buf)
+          (should (string-match-p "HALF-DRAWN COMPLETE" (buffer-string)))
+          (should-not ghostel--hidden-cursor-redraw-deadline)
+          (should ghostel--cursor-style)
+          ;; Once a hidden-cursor frame times out and renders, steady hidden
+          ;; cursor updates (e.g. spinners or htop) do not defer again.
+          (ghostel--write-vt ghostel--term "\e[?25lSPINNER-1")
+          (ghostel--redraw-now buf)
+          (should-not (string-match-p "SPINNER-1" (buffer-string)))
+          (setq ghostel--hidden-cursor-redraw-deadline
+                (time-subtract (current-time) 0.001))
+          (ghostel--redraw-now buf)
+          (should (string-match-p "SPINNER-1" (buffer-string)))
+          (should-not ghostel--cursor-style)
+          (should-not ghostel--hidden-cursor-redraw-deadline)
+          (ghostel--write-vt ghostel--term " SPINNER-2")
+          (ghostel--redraw-now buf)
+          (should (string-match-p "SPINNER-2" (buffer-string)))
+          (should-not ghostel--hidden-cursor-redraw-deadline))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf
+          (when ghostel--redraw-timer
+            (cancel-timer ghostel--redraw-timer)))
+        (kill-buffer buf)))))
+
 (ert-deftest ghostel-test-resize-width-change-full-repaint ()
   "After width change on alt screen, all rows repainted correctly.
 Matches the real htop scenario: width changes from wide to narrow,
